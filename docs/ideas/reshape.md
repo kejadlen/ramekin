@@ -276,8 +276,12 @@ layout and navigation (`pane.split`, `client.tab.goto`, session switching)
 and refused the actions that reach the Mac beyond Rex (`client.url.open`,
 opening files, `client.host.forward_port`, `pane.insert_file`, settings
 and install actions, OSC 52 writes).
-The Rex frontend waits on that. If it doesn't come, the fallbacks are the
-terminal frontend with the broker's Rex service, or a filtering proxy in
+The Rex frontend waits on that. **Until then, Rex goes through the
+broker** (decided 2026-11-28): the Mac app never connects to a ramekin
+container, and the broker's Rex service from `broker.md` drives your host
+Rex, with the useful Remote Control actions (switching your Mac to the
+session's panes, focusing a tab) added as allowlisted tools. If per-host
+permissions never come, that stays the design. The other fallback is a filtering proxy in
 ramekin that passes the allowed client actions and drops the rest
 (fragile, since Rex's protocol is undocumented).
 
@@ -287,7 +291,8 @@ agent's pane is a Rex pane now.
 ## The channel
 
 The broker stays as designed, MCP over a session socket with the
-in-container `ramekin mcp` and `ramekin call`, minus the Rex service. It
+in-container `ramekin mcp` and `ramekin call`. Its Rex service is the
+interim way to reach Rex, and is dropped once the Rex frontend lands. It
 becomes the **only** path from agent to host:
 
 - **Outbox → broker tool.** `outbox_report { name, markdown }` replaces
@@ -332,7 +337,7 @@ Against `../threat-model.md` plus the deltas in the other two idea docs:
 - **New: the Rex package token (X3).** `REX_PACKAGE_TOKEN` leaking from the
   build phase. **Mitigated** by keeping it out of the agent container.
   Same shape as R11, which the nix redesign removes.
-- **Removed: the broker's Rex service.** Its entries (pane clutter, panes
+- **Removed later: the broker's Rex service,** once the frontend lands. Its entries (pane clutter, panes
   that look like yours) move into X1, as panes in a separate host window
   labeled with the session.
 - **Narrowed: R1.** `agent` adapters are user-layer-only, so a repo can't
@@ -352,14 +357,15 @@ Each step is useful on its own:
 3. **Rex verification.** Per-host trust from superlogical, then the
    client-edge requirements and the Apple networking tested against a
    real Rex before building anything on them.
-4. **Rex frontend.** The server as the main process, the supervisor,
-   `ls`/`attach`/`stop`, and the `frontend` KDL node.
-5. **Broker core with the outbox on it.**
+4. **Broker core with the outbox and the Rex service on it.** The interim
+   Rex path, with allowlisted Remote Control actions.
+5. **Rex frontend,** once Rex has per-host permissions. The server as the
+   main process, the supervisor, `ls`/`attach`/`stop`, and the `frontend`
+   KDL node. The broker's Rex service is removed.
 6. **The Claude plugin and pi extension.**
 7. **Plans and host services,** if wanted.
 
-Steps 1 and 2 don't depend on the Rex answers. If step 3 fails, skip 4 and
-build the broker's Rex service from `broker.md` instead.
+Steps 1, 2, and 4 don't depend on the Rex answers.
 
 ## Open questions
 
