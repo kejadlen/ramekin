@@ -209,7 +209,7 @@ Fixing the config is up to you on the host, for example by handing a report to a
 
 A built-in system prompt (`ramekin-prompt.md`) is rendered per session, mounted read-only at `/root/.ramekin/ramekin-prompt.md`, and passed to the agent (`--append-system-prompt` for pi, `--append-system-prompt-file` for Claude). It tells the agent about the container environment — the workspace mount, ephemeral filesystem, read-only config, the outbox, and networking. `AGENTS.md`/`CLAUDE.md` remain fully available for user customization.
 
-For Claude, the base image bakes in yolo mode: managed settings set `permissions.defaultMode = bypassPermissions` and `IS_SANDBOX=1` acknowledges the container as the sandbox.
+For Claude, ramekin turns on yolo mode: each Claude session mounts managed settings read-only at `/etc/claude-code/managed-settings.json`, setting `permissions.defaultMode = bypassPermissions`, and the base image sets `IS_SANDBOX=1` to acknowledge the container as the sandbox.
 
 The base image also sets `RAMEKIN=1`, so host config mounted into the container, such as a pi extension or a Claude hook, can check for it to detect a ramekin session under any runtime.
 

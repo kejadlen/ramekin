@@ -15,7 +15,8 @@ src/
   runtime.rs            # Container runtimes (Docker, Apple): image builds, session runs, compose generation
 build.rs                # Sets RAMEKIN_VERSION from env or git rev
 assets/
-  Dockerfile            # Base image: both agents (+ claude managed settings, IS_SANDBOX, RAMEKIN)
+  Dockerfile            # Base image: both agents (+ IS_SANDBOX, RAMEKIN)
+  claude-managed-settings.json  # Mounted into Claude sessions: bypass-permissions mode
   ramekin-prompt.md     # System prompt template appended inside the container
 clippy.toml             # Disallows std::fs in favor of fs-err
 justfile                # Local dev tasks (check, fmt, clippy, test, install)

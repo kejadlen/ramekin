@@ -16,6 +16,15 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 const DOCKERFILE: &str = include_str!("../assets/Dockerfile");
 const RAMEKIN_PROMPT: &str = include_str!("../assets/ramekin-prompt.md");
 
+/// Claude's managed settings: bypass-permissions mode, without the
+/// once-per-machine acceptance dialog. Managed settings is the highest tier,
+/// so this overrides whatever's in the mounted host `~/.claude`. The
+/// container is the sandbox, so prompting is redundant.
+const CLAUDE_MANAGED_SETTINGS: &str = include_str!("../assets/claude-managed-settings.json");
+
+/// Where Claude Code reads managed settings on Linux.
+const CLAUDE_MANAGED_SETTINGS_TARGET: &str = "/etc/claude-code/managed-settings.json";
+
 const VERSION: &str = env!("RAMEKIN_VERSION");
 
 /// Tag of the base image. One image carries both agents — the generated
@@ -278,6 +287,11 @@ impl AgentState {
                     fs_err::create_dir_all(session_dir.join("claude").join(name))
                         .into_diagnostic()?;
                 }
+                fs_err::write(
+                    session_dir.join("claude-managed-settings.json"),
+                    CLAUDE_MANAGED_SETTINGS,
+                )
+                .into_diagnostic()?;
             }
         }
         Ok(())
@@ -327,6 +341,13 @@ impl AgentState {
                         format!("/root/.claude/{name}"),
                     )
                 }));
+                // Session-mounted rather than baked into the image, so the
+                // image carries nothing agent-specific.
+                mounts.push(config::ResolvedMount {
+                    source: session_dir.join("claude-managed-settings.json"),
+                    target: CLAUDE_MANAGED_SETTINGS_TARGET.into(),
+                    writable: false,
+                });
                 mounts
             }
         }
@@ -1267,6 +1288,21 @@ mod tests {
             assert_eq!(m.source, Path::new("/cache/sessions/abc/claude").join(name));
             assert!(m.writable);
         }
+
+        // Managed settings come from the session dir, read-only.
+        let settings =
+            target(CLAUDE_MANAGED_SETTINGS_TARGET).expect("claude managed settings mount");
+        assert_eq!(
+            settings.source,
+            PathBuf::from("/cache/sessions/abc/claude-managed-settings.json")
+        );
+        assert!(!settings.writable);
+    }
+
+    #[test]
+    fn claude_managed_settings_turn_on_bypass_mode() {
+        assert!(CLAUDE_MANAGED_SETTINGS.contains(r#""defaultMode": "bypassPermissions""#));
+        assert!(CLAUDE_MANAGED_SETTINGS.contains(r#""skipDangerousModePermissionPrompt": true"#));
     }
 
     #[test]
@@ -1290,6 +1326,8 @@ mod tests {
 
         let sessions = target("/root/.pi/agent/sessions").expect("sessions mount");
         assert_eq!(sessions.source, PathBuf::from("/data/repos/x-1/sessions"));
+        // Pi gets no Claude managed settings.
+        assert!(target(CLAUDE_MANAGED_SETTINGS_TARGET).is_none());
     }
 
     fn row(source: &str, writable: bool, tag: &str) -> MountRow {
