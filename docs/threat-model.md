@@ -1,6 +1,6 @@
 # Threat model
 
-Ramekin runs coding agents with every permission prompt turned off: the base image sets Claude's `permissions.defaultMode` to `bypassPermissions`, and pi has no prompts to begin with. The container and its mounts are therefore the only thing standing between the agent and the host. This document describes what that boundary protects, who attacks it, where it holds, and where it doesn't.
+Ramekin runs coding agents with every permission prompt turned off: ramekin mounts managed settings that set Claude's `permissions.defaultMode` to `bypassPermissions`, and pi has no prompts to begin with. The container and its mounts are therefore the only thing standing between the agent and the host. This document describes what that boundary protects, who attacks it, where it holds, and where it doesn't.
 
 It was last checked against the code at revision `81051a4` (base image: bump node 24 to 26). Revisit it whenever a change touches mounts, config layers, image builds, persistence, or networking.
 
