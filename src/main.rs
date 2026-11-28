@@ -16,15 +16,6 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 const DOCKERFILE: &str = include_str!("../assets/Dockerfile");
 const RAMEKIN_PROMPT: &str = include_str!("../assets/ramekin-prompt.md");
 
-/// Claude's managed settings: bypass-permissions mode, without the
-/// once-per-machine acceptance dialog. Managed settings is the highest tier,
-/// so this overrides whatever's in the mounted host `~/.claude`. The
-/// container is the sandbox, so prompting is redundant.
-const CLAUDE_MANAGED_SETTINGS: &str = include_str!("../assets/claude-managed-settings.json");
-
-/// Where Claude Code reads managed settings on Linux.
-const CLAUDE_MANAGED_SETTINGS_TARGET: &str = "/etc/claude-code/managed-settings.json";
-
 const VERSION: &str = env!("RAMEKIN_VERSION");
 
 /// Tag of the base image. One image carries both agents — the generated
@@ -34,19 +25,6 @@ const BASE_IMAGE: &str = "ramekin-agent";
 
 /// Container path of the rendered per-session system prompt.
 const PROMPT_TARGET: &str = "/root/.ramekin/ramekin-prompt.md";
-
-/// The `~/.claude` subdirectories that are caches and scratch, bound to
-/// fresh session-scoped dirs so they don't accumulate in the persistent
-/// claude state. A best-current-guess denylist; everything else persists
-/// (worst case: rot) rather than vanishing (worst case: lost auth).
-const CLAUDE_EPHEMERAL: &[&str] = &["statsig", "todos", "shell-snapshots", "debug"];
-
-/// The files in pi's agent dir that are runtime state rather than config,
-/// bound individually from `$XDG_DATA_HOME/ramekin/agents/pi/` so they
-/// survive the otherwise-ephemeral agent dir: credentials and the model
-/// catalog cache. Kept to files pi is known to write — anything else it
-/// writes shows up in the teardown report as a candidate for this list.
-const PI_PERSISTENT_FILES: &[&str] = &["auth.json", "models-store.json"];
 
 #[derive(Parser)]
 #[command(about = "Run a coding agent (pi or Claude Code) in a containerized environment", version = VERSION)]
@@ -193,114 +171,123 @@ fn agent_label(report: &outbox::Report) -> &str {
 // AgentState
 // ---------------------------------------------------------------------------
 
-/// Host-side persistent state for the active agent, and how it mounts.
-///
-/// The two agents get opposite persistence policies, chosen by failure mode:
-/// pi is ephemeral by default with an allowlist of what persists (its
-/// persistent surface is small and stable); claude persists by default with
-/// a denylist of known junk (an unclassified new state file should rot, not
-/// vanish along with auth or onboarding state).
-enum AgentState {
-    Pi {
-        /// `$XDG_DATA_HOME/ramekin/agents/pi/`; holds the global state that
-        /// survives across sessions — `PI_PERSISTENT_FILES`.
-        state_dir: PathBuf,
-        /// `$XDG_DATA_HOME/ramekin/repos/<slug>/sessions/`.
-        repo_sessions_dir: PathBuf,
-    },
-    Claude {
-        /// `$XDG_DATA_HOME/ramekin/agents/claude/` → `/root/.claude`.
-        /// Global across repos so OAuth tokens, account identity, and
-        /// onboarding state survive switching workspaces.
-        data_dir: PathBuf,
-        /// `$XDG_DATA_HOME/ramekin/agents/claude.json` → `/root/.claude.json`
-        /// (sibling to `~/.claude/`, not inside it). Its cwd-keyed `projects`
-        /// map partitions per repo via the `/workspace/<slug>` mount, so the
-        /// file itself stays global.
-        state_file: PathBuf,
-    },
+/// Host-side persistent state for the active agent, and how it mounts,
+/// following the agent's `StatePolicy`.
+struct AgentState {
+    agent: config::Agent,
+    /// `$XDG_DATA_HOME/ramekin/agents/<name>/`, holding globally kept state.
+    state_dir: PathBuf,
+    /// `$XDG_DATA_HOME/ramekin/repos/<slug>/`, holding per-repo kept dirs.
+    repo_dir: PathBuf,
+    /// `$XDG_DATA_HOME/ramekin/agents/`, where kept files from outside the
+    /// config dir sit beside the state dir.
+    agents_dir: PathBuf,
 }
 
 impl AgentState {
-    fn for_agent(agent: &config::Agent, data_home: &Path, repo_slug: &str) -> Result<Self> {
-        match agent.name.as_str() {
-            "pi" => Ok(Self::Pi {
-                state_dir: data_home.join("agents/pi"),
-                repo_sessions_dir: data_home.join(format!("repos/{repo_slug}/sessions")),
-            }),
-            "claude" => Ok(Self::Claude {
-                data_dir: data_home.join("agents/claude"),
-                state_file: data_home.join("agents/claude.json"),
-            }),
-            other => {
-                bail!("agent `{other}` has no state policy");
-            }
+    fn for_agent(agent: &config::Agent, data_home: &Path, repo_slug: &str) -> Self {
+        let agents_dir = data_home.join("agents");
+        Self {
+            agent: agent.clone(),
+            state_dir: agents_dir.join(&agent.name),
+            repo_dir: data_home.join(format!("repos/{repo_slug}")),
+            agents_dir,
+        }
+    }
+
+    /// Every persisted path, global then per repo.
+    fn persisted(&self) -> Vec<Persisted> {
+        let state = &self.agent.state;
+        let global = state
+            .global
+            .iter()
+            .map(|entry| self.locate(entry, &self.state_dir, &self.agents_dir, false));
+        let per_repo = state
+            .per_repo
+            .iter()
+            .map(|entry| self.locate(entry, &self.repo_dir, &self.repo_dir, true));
+        global.chain(per_repo).collect()
+    }
+
+    /// Where an entry lives on the host: under `base` when it's relative to
+    /// the config dir, or under `outside` when it's an absolute container
+    /// path, named without its leading dot.
+    fn locate(&self, entry: &str, base: &Path, outside: &Path, per_repo: bool) -> Persisted {
+        let (name, dir) = split_dir(entry);
+        let (host, target) = if name.starts_with('/') {
+            (outside.join(outside_name(name)), name.to_string())
+        } else {
+            (
+                base.join(name),
+                format!("{}/{name}", self.agent.container_config_dir),
+            )
+        };
+        Persisted {
+            host,
+            target,
+            dir,
+            per_repo,
+        }
+    }
+
+    /// Where a per-repo file would have lived had it been global, so a new
+    /// repo can start from it.
+    fn global_seed(&self, entry: &str) -> PathBuf {
+        let (name, _) = split_dir(entry);
+        if name.starts_with('/') {
+            self.agents_dir.join(outside_name(name))
+        } else {
+            self.state_dir.join(name)
         }
     }
 
     /// Materialize persistent host-side state. Idempotent.
     fn prepare(&self, xdg: &xdg::BaseDirectories) -> Result<()> {
-        match self {
-            Self::Pi {
-                state_dir,
-                repo_sessions_dir,
-            } => {
-                fs_err::create_dir_all(state_dir).into_diagnostic()?;
-                fs_err::create_dir_all(repo_sessions_dir).into_diagnostic()?;
-
-                // Migrate auth from the pre-redesign location
-                // (~/.config/ramekin/agent/auth.json) before the init below
-                // would claim the path with an empty file.
-                let auth_file = state_dir.join("auth.json");
-                if !auth_file.exists()
-                    && let Some(old) = xdg
-                        .get_config_home()
-                        .map(|config_home| config_home.join("agent/auth.json"))
-                        .filter(|p| p.exists())
-                {
-                    info!(from = %old.display(), to = %auth_file.display(), "migrating pi auth");
-                    fs_err::copy(&old, &auth_file).into_diagnostic()?;
-                }
-
-                // These bind-mount as files, so they have to exist before the
-                // container starts.
-                for name in PI_PERSISTENT_FILES {
-                    init_json_file(&state_dir.join(name))?;
-                }
+        fs_err::create_dir_all(&self.state_dir).into_diagnostic()?;
+        if self.agent.name == "pi" {
+            migrate_legacy_pi_auth(xdg, &self.state_dir)?;
+        }
+        // A per-repo file that used to be global (Claude's `~/.claude.json`)
+        // starts each new repo from the global copy, so identity and
+        // onboarding carry over. The global copy is no longer mounted, so
+        // sessions can't change what later repos start from.
+        for entry in &self.agent.state.per_repo {
+            let path = self.locate(entry, &self.repo_dir, &self.repo_dir, true);
+            let seed = self.global_seed(entry);
+            if !path.dir && !path.host.exists() && seed.is_file() {
+                fs_err::create_dir_all(&self.repo_dir).into_diagnostic()?;
+                info!(from = %seed.display(), to = %path.host.display(), "seeding per-repo state");
+                fs_err::copy(&seed, &path.host).into_diagnostic()?;
             }
-            Self::Claude {
-                data_dir,
-                state_file,
-            } => {
-                fs_err::create_dir_all(data_dir).into_diagnostic()?;
-                init_json_file(state_file)?;
+        }
+        // Bind sources have to exist before the container starts.
+        for path in self.persisted() {
+            if path.dir {
+                fs_err::create_dir_all(&path.host).into_diagnostic()?;
+            } else {
+                if let Some(parent) = path.host.parent() {
+                    fs_err::create_dir_all(parent).into_diagnostic()?;
+                }
+                init_state_file(&path.host)?;
             }
         }
         Ok(())
     }
 
-    /// Create the session-scoped directories this agent's mounts need.
+    /// Create the session-scoped files and dirs this agent's mounts need.
     fn prepare_session(&self, session_dir: &Path) -> Result<()> {
-        match self {
-            Self::Pi { .. } => {
-                fs_err::create_dir_all(session_dir.join("agent")).into_diagnostic()?;
-            }
-            Self::Claude { .. } => {
-                for name in CLAUDE_EPHEMERAL {
-                    fs_err::create_dir_all(session_dir.join("claude").join(name))
-                        .into_diagnostic()?;
-                }
-                fs_err::write(
-                    session_dir.join("claude-managed-settings.json"),
-                    CLAUDE_MANAGED_SETTINGS,
-                )
-                .into_diagnostic()?;
-            }
+        fs_err::create_dir_all(session_dir.join("agent")).into_diagnostic()?;
+        if !self.agent.session_files.is_empty() {
+            fs_err::create_dir_all(session_dir.join("files")).into_diagnostic()?;
+        }
+        for (i, file) in self.agent.session_files.iter().enumerate() {
+            fs_err::write(session_file_path(session_dir, i), &file.contents).into_diagnostic()?;
         }
         Ok(())
     }
 
-    /// Agent-state mounts for one session. Read-only host-config mounts
+    /// Agent-state mounts for one session: a fresh empty writable config
+    /// dir, with the kept pieces bound on top. Read-only host-config mounts
     /// from the binary layer sit above these.
     fn mounts(&self, session_dir: &Path) -> Vec<config::ResolvedMount> {
         let rw = |source: PathBuf, target: String| config::ResolvedMount {
@@ -308,77 +295,113 @@ impl AgentState {
             target,
             writable: true,
         };
-        match self {
-            // Fresh empty writable dir per session, with the allowlisted
-            // persistent pieces bound on top.
-            Self::Pi {
-                state_dir,
-                repo_sessions_dir,
-            } => {
-                let mut mounts = vec![rw(session_dir.join("agent"), config::PI_AGENT_DIR.into())];
-                mounts.extend(PI_PERSISTENT_FILES.iter().map(|name| {
-                    rw(
-                        state_dir.join(name),
-                        format!("{}/{name}", config::PI_AGENT_DIR),
-                    )
-                }));
-                mounts.push(rw(
-                    repo_sessions_dir.clone(),
-                    format!("{}/sessions", config::PI_AGENT_DIR),
-                ));
-                mounts
-            }
-            // Persistent state dir and state file, with fresh session-scoped
-            // dirs bound over the known ephemeral subdirs.
-            Self::Claude {
-                data_dir,
-                state_file,
-            } => {
-                let mut mounts = vec![
-                    rw(data_dir.clone(), "/root/.claude".into()),
-                    rw(state_file.clone(), "/root/.claude.json".into()),
-                ];
-                mounts.extend(CLAUDE_EPHEMERAL.iter().map(|name| {
-                    rw(
-                        session_dir.join("claude").join(name),
-                        format!("/root/.claude/{name}"),
-                    )
-                }));
-                // Session-mounted rather than baked into the image, so the
-                // image carries nothing agent-specific.
-                mounts.push(config::ResolvedMount {
-                    source: session_dir.join("claude-managed-settings.json"),
-                    target: CLAUDE_MANAGED_SETTINGS_TARGET.into(),
+        let mut mounts = vec![rw(
+            self.report_dir(session_dir),
+            self.agent.container_config_dir.clone(),
+        )];
+        mounts.extend(self.persisted().into_iter().map(|p| rw(p.host, p.target)));
+        // Session-mounted rather than baked into the image, so the image
+        // carries nothing agent-specific.
+        mounts.extend(
+            self.agent
+                .session_files
+                .iter()
+                .enumerate()
+                .map(|(i, file)| config::ResolvedMount {
+                    source: session_file_path(session_dir, i),
+                    target: file.target.clone(),
                     writable: false,
-                });
-                mounts
-            }
-        }
+                }),
+        );
+        mounts
     }
 
-    /// The session-scoped dir whose discarded writes the teardown report
-    /// inspects. Only pi has one: its whole agent dir is ephemeral, so a
-    /// novel write there is a candidate for the persistent allowlist.
-    /// Claude's session-scoped dirs are the ephemeral denylist — already
-    /// classified junk, not worth reporting every run.
-    fn report_dir(&self, session_dir: &Path) -> Option<PathBuf> {
-        match self {
-            Self::Pi { .. } => Some(session_dir.join("agent")),
-            Self::Claude { .. } => None,
-        }
+    /// The session-scoped config dir, whose writes the teardown report
+    /// inspects before it's discarded.
+    fn report_dir(&self, session_dir: &Path) -> PathBuf {
+        session_dir.join("agent")
     }
 
-    /// Labelled host paths for `ramekin config` output.
-    fn state_labels(&self) -> Vec<(&'static str, &Path)> {
-        match self {
-            Self::Pi {
-                state_dir,
-                repo_sessions_dir,
-            } => vec![("pi state", state_dir), ("sessions", repo_sessions_dir)],
-            Self::Claude {
-                data_dir,
-                state_file,
-            } => vec![("claude  ", data_dir), ("state   ", state_file)],
+    /// Labelled host paths for `ramekin config` output: the state dir, then
+    /// anything persisted outside it.
+    fn state_labels(&self) -> Vec<(String, PathBuf)> {
+        let mut labels = vec![("state".to_string(), self.state_dir.clone())];
+        labels.extend(
+            self.persisted()
+                .into_iter()
+                .filter(|p| !p.host.starts_with(&self.state_dir))
+                .map(|p| {
+                    let label = if p.per_repo { "repo" } else { "global" };
+                    (label.to_string(), p.host)
+                }),
+        );
+        labels
+    }
+}
+
+/// One persisted path: where it lives on the host and where it mounts.
+struct Persisted {
+    host: PathBuf,
+    target: String,
+    dir: bool,
+    per_repo: bool,
+}
+
+/// Host name for a path outside the config dir: its file name without the
+/// leading dot (`/root/.claude.json` → `claude.json`).
+fn outside_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().trim_start_matches('.').to_string())
+        .unwrap_or_default()
+}
+
+/// Split a state entry into its path and whether a trailing `/` marks it
+/// as a dir.
+fn split_dir(entry: &str) -> (&str, bool) {
+    match entry.strip_suffix('/') {
+        Some(name) => (name, true),
+        None => (entry, false),
+    }
+}
+
+/// Where the `index`th session file is written in the session dir.
+fn session_file_path(session_dir: &Path, index: usize) -> PathBuf {
+    session_dir.join(format!("files/{index}"))
+}
+
+/// Migrate pi auth from the pre-redesign location
+/// (`~/.config/ramekin/agent/auth.json`) before the init in `prepare` would
+/// claim the path with an empty file.
+fn migrate_legacy_pi_auth(xdg: &xdg::BaseDirectories, state_dir: &Path) -> Result<()> {
+    let auth_file = state_dir.join("auth.json");
+    if !auth_file.exists()
+        && let Some(old) = xdg
+            .get_config_home()
+            .map(|config_home| config_home.join("agent/auth.json"))
+            .filter(|p| p.exists())
+    {
+        info!(from = %old.display(), to = %auth_file.display(), "migrating pi auth");
+        fs_err::copy(&old, &auth_file).into_diagnostic()?;
+    }
+    Ok(())
+}
+
+/// Create a state file that has to exist before it can be bind-mounted.
+/// JSON files start as `{}` so the agent can parse them; anything else
+/// starts empty.
+fn init_state_file(file: &Path) -> Result<()> {
+    if file.extension().is_some_and(|ext| ext == "json") {
+        init_json_file(file)
+    } else {
+        match fs_err::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(file)
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e).into_diagnostic(),
         }
     }
 }
@@ -450,7 +473,7 @@ impl Ramekin {
         let config = config::ScopedConfig::load(&workspace, &workspace_target, cli_profile)
             .wrap_err("failed to load ramekin configuration")?;
 
-        let agent_state = AgentState::for_agent(config.agent(), &data_home, &repo_slug)?;
+        let agent_state = AgentState::for_agent(config.agent(), &data_home, &repo_slug);
 
         Ok(Self {
             workspace,
@@ -604,7 +627,7 @@ impl Ramekin {
         println!();
         println!("Ramekin directories");
         for (label, path) in self.agent_state.state_labels() {
-            println!("  {label} {}", path.display());
+            println!("  {label:<8} {}", path.display());
         }
         println!("  cache    {}", self.cache_dir.display());
         let outbox_dir = self
@@ -803,13 +826,22 @@ impl Ramekin {
         // Mount targets inside the agent dir show up on the host as empty
         // artifacts the runtime creates to serve as mount points; the
         // teardown report has to know to skip them.
+        // Known junk is skipped the same way, so the report only names
+        // writes that might deserve persistence.
         let agent_dir_mountpoints: BTreeSet<PathBuf> = mounts
             .iter()
             .filter_map(|m| {
                 m.target
-                    .strip_prefix(&format!("{}/", config::PI_AGENT_DIR))
+                    .strip_prefix(&format!("{}/", agent.container_config_dir))
                     .map(PathBuf::from)
             })
+            .chain(
+                agent
+                    .state
+                    .junk
+                    .iter()
+                    .map(|j| PathBuf::from(split_dir(j).0)),
+            )
             .collect();
 
         let (masks, binds): (Vec<_>, Vec<_>) = mounts.into_iter().partition(|m| m.is_mask());
@@ -840,15 +872,14 @@ impl Ramekin {
         // Anything the agent wrote to its session-scoped dir is about to be
         // discarded; log it so a path that deserves persistence gets noticed
         // instead of silently vanishing.
-        if let Some(report_dir) = self.agent_state.report_dir(&session_dir) {
-            match discarded_writes(&report_dir, &agent_dir_mountpoints) {
-                Ok(paths) => {
-                    for path in paths {
-                        warn!(path = %path.display(), "discarding session-scoped agent write");
-                    }
+        let report_dir = self.agent_state.report_dir(&session_dir);
+        match discarded_writes(&report_dir, &agent_dir_mountpoints) {
+            Ok(paths) => {
+                for path in paths {
+                    warn!(path = %path.display(), "discarding session-scoped agent write");
                 }
-                Err(e) => error!("failed to inspect session agent dir: {e}"),
             }
+            Err(e) => error!("failed to inspect session agent dir: {e}"),
         }
 
         // A non-empty outbox survives teardown as pending reports.
@@ -1262,58 +1293,59 @@ mod tests {
     }
 
     #[test]
-    fn claude_state_mounts_partition_persistent_and_ephemeral() {
-        let state = AgentState::Claude {
-            data_dir: PathBuf::from("/data/agents/claude"),
-            state_file: PathBuf::from("/data/agents/claude.json"),
-        };
+    fn claude_state_mounts_allowlist_persistence() {
+        let state = AgentState::for_agent(&config::Agent::claude(), Path::new("/data"), "x-1");
         let mounts = state.mounts(Path::new("/cache/sessions/abc"));
         let target = |t: &str| mounts.iter().find(|m| m.target == t);
 
-        let data = target("/root/.claude").expect("claude data dir mount");
-        assert_eq!(data.source, PathBuf::from("/data/agents/claude"));
-        assert!(data.writable);
+        let agent_dir = target("/root/.claude").expect("session config dir mount");
+        assert_eq!(agent_dir.source, PathBuf::from("/cache/sessions/abc/agent"));
+        assert!(agent_dir.writable);
 
-        let state_file = target("/root/.claude.json").expect("claude state file mount");
-        assert_eq!(state_file.source, PathBuf::from("/data/agents/claude.json"));
-
-        // Ephemeral denylist dirs bind session-scoped dirs over the junk.
-        for name in CLAUDE_EPHEMERAL {
-            let m = target(&format!("/root/.claude/{name}"))
-                .unwrap_or_else(|| panic!("missing ephemeral mount for {name}"));
-            assert_eq!(m.source, Path::new("/cache/sessions/abc/claude").join(name));
+        for name in [".credentials.json", "history.jsonl", "plugins"] {
+            let m =
+                target(&format!("/root/.claude/{name}")).unwrap_or_else(|| panic!("{name} mount"));
+            assert_eq!(m.source, Path::new("/data/agents/claude").join(name));
             assert!(m.writable);
         }
 
+        // The state file outside the config dir is per repo.
+        let state_file = target("/root/.claude.json").expect("claude state file mount");
+        assert_eq!(
+            state_file.source,
+            PathBuf::from("/data/repos/x-1/claude.json")
+        );
+
+        let projects = target("/root/.claude/projects").expect("projects mount");
+        assert_eq!(projects.source, PathBuf::from("/data/repos/x-1/projects"));
+
         // Managed settings come from the session dir, read-only.
         let settings =
-            target(CLAUDE_MANAGED_SETTINGS_TARGET).expect("claude managed settings mount");
+            target(config::CLAUDE_MANAGED_SETTINGS_TARGET).expect("claude managed settings mount");
         assert_eq!(
             settings.source,
-            PathBuf::from("/cache/sessions/abc/claude-managed-settings.json")
+            PathBuf::from("/cache/sessions/abc/files/0")
         );
         assert!(!settings.writable);
     }
 
     #[test]
     fn claude_managed_settings_turn_on_bypass_mode() {
-        assert!(CLAUDE_MANAGED_SETTINGS.contains(r#""defaultMode": "bypassPermissions""#));
-        assert!(CLAUDE_MANAGED_SETTINGS.contains(r#""skipDangerousModePermissionPrompt": true"#));
+        let settings = config::CLAUDE_MANAGED_SETTINGS;
+        assert!(settings.contains(r#""defaultMode": "bypassPermissions""#));
+        assert!(settings.contains(r#""skipDangerousModePermissionPrompt": true"#));
     }
 
     #[test]
     fn pi_state_mounts_allowlist_persistence() {
-        let state = AgentState::Pi {
-            state_dir: PathBuf::from("/data/agents/pi"),
-            repo_sessions_dir: PathBuf::from("/data/repos/x-1/sessions"),
-        };
+        let state = AgentState::for_agent(&config::Agent::pi(), Path::new("/data"), "x-1");
         let mounts = state.mounts(Path::new("/cache/sessions/abc"));
         let target = |t: &str| mounts.iter().find(|m| m.target == t);
 
         let agent_dir = target("/root/.pi/agent").expect("session agent dir mount");
         assert_eq!(agent_dir.source, PathBuf::from("/cache/sessions/abc/agent"));
 
-        for name in PI_PERSISTENT_FILES {
+        for name in ["auth.json", "models-store.json"] {
             let m = target(&format!("/root/.pi/agent/{name}"))
                 .unwrap_or_else(|| panic!("{name} mount"));
             assert_eq!(m.source, PathBuf::from(format!("/data/agents/pi/{name}")));
@@ -1323,7 +1355,57 @@ mod tests {
         let sessions = target("/root/.pi/agent/sessions").expect("sessions mount");
         assert_eq!(sessions.source, PathBuf::from("/data/repos/x-1/sessions"));
         // Pi gets no Claude managed settings.
-        assert!(target(CLAUDE_MANAGED_SETTINGS_TARGET).is_none());
+        assert!(target(config::CLAUDE_MANAGED_SETTINGS_TARGET).is_none());
+    }
+
+    #[test]
+    fn per_repo_state_file_starts_from_the_global_copy() {
+        let data = tempfile::tempdir().unwrap();
+        let xdg = xdg::BaseDirectories::with_prefix("ramekin-test");
+        fs_err::create_dir_all(data.path().join("agents")).unwrap();
+        fs_err::write(data.path().join("agents/claude.json"), "{\"userID\":\"u\"}").unwrap();
+
+        let claude = AgentState::for_agent(&config::Agent::claude(), data.path(), "x-1");
+        claude.prepare(&xdg).unwrap();
+        let per_repo = data.path().join("repos/x-1/claude.json");
+        assert_eq!(
+            fs_err::read_to_string(&per_repo).unwrap(),
+            "{\"userID\":\"u\"}"
+        );
+
+        // An existing per-repo copy is left alone.
+        fs_err::write(&per_repo, "{}").unwrap();
+        claude.prepare(&xdg).unwrap();
+        assert_eq!(fs_err::read_to_string(&per_repo).unwrap(), "{}");
+    }
+
+    #[test]
+    fn prepare_materializes_state_for_each_policy() {
+        let data = tempfile::tempdir().unwrap();
+        let xdg = xdg::BaseDirectories::with_prefix("ramekin-test");
+        let session = tempfile::tempdir().unwrap();
+
+        let pi = AgentState::for_agent(&config::Agent::pi(), data.path(), "x-1");
+        pi.prepare(&xdg).unwrap();
+        pi.prepare_session(session.path()).unwrap();
+        assert_eq!(
+            fs_err::read_to_string(data.path().join("agents/pi/auth.json")).unwrap(),
+            "{}\n"
+        );
+        assert!(data.path().join("repos/x-1/sessions").is_dir());
+        assert!(session.path().join("agent").is_dir());
+
+        let claude = AgentState::for_agent(&config::Agent::claude(), data.path(), "x-1");
+        claude.prepare(&xdg).unwrap();
+        claude.prepare_session(session.path()).unwrap();
+        assert!(data.path().join("agents/claude/plugins").is_dir());
+        assert!(data.path().join("agents/claude/history.jsonl").is_file());
+        assert!(data.path().join("repos/x-1/claude.json").is_file());
+        assert!(data.path().join("repos/x-1/projects").is_dir());
+        assert_eq!(
+            fs_err::read_to_string(session.path().join("files/0")).unwrap(),
+            config::CLAUDE_MANAGED_SETTINGS
+        );
     }
 
     fn row(source: &str, writable: bool, tag: &str) -> MountRow {
