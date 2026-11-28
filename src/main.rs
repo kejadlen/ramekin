@@ -618,6 +618,20 @@ impl Ramekin {
         }
 
         println!();
+        println!("Agents");
+        for (name, sv) in &self.config.agents {
+            let marker = if *name == self.config.agent().name {
+                "*"
+            } else {
+                " "
+            };
+            println!(
+                "  {marker} {name} ({}, {} -> {})",
+                sv.scope, sv.value.host_config_dir, sv.value.container_config_dir
+            );
+        }
+
+        println!();
         println!("Runtime");
         println!(
             "  {} (selected by {})",
