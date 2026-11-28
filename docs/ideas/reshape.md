@@ -105,33 +105,23 @@ Claude's.
 
 The nix redesign stands as written: a bootstrap image, a harness flake on
 the host, the repo's own flake for its toolchain, two-phase sessions with
-a read-only `/nix`. Two changes:
+a read-only `/nix`. Ramekin's own repo still ships almost nothing
+nix-wise. Two things that could have pushed it to grow don't need to:
 
-- **The image is built by nix.** `dockerTools.streamLayeredImage` from
-  ramekin's own flake, loaded into the runtime with `docker load` or
-  `container image load`. `assets/Dockerfile` goes away completely.
-- **Ramekin's own flake grows.** The nix redesign had it ship almost
-  nothing. It would now export:
-  - `packages.ramekin` for the host and Linux (the in-container client),
-  - `packages.image`, the bootstrap image,
-  - `packages.claude-plugin` and `packages.pi-extension` (see
-    [Integrations](#integrations)),
-  - `lib.mkHarness`, so the harness flake in dotfiles is a few lines:
+- **The in-container `ramekin`.** The broker needs a Linux `ramekin` in the
+  container. The release workflow already builds Linux binaries and a
+  DotSlash file, so the harness flake pulls the matching release (a
+  `fetchurl` or that DotSlash file). A dev build can be mounted over it.
+- **Agent integrations.** These are embedded in the CLI and mounted per
+  session, the same way the prompt is. See [Integrations](#integrations).
 
-```nix
-{
-  inputs.ramekin.url = "github:kejadlen/ramekin";
-  inputs.project.url = "github:kejadlen/ramekin?dir=nix/empty-project";
-  outputs = { ramekin, project, ... }: ramekin.lib.mkHarness {
-    inherit project;
-    agents = p: [ p.pi p.claude-code ];
-    tools = p: [ p.git p.jujutsu p.ripgrep p.difftastic p.rex ];
-  };
-}
-```
+The bootstrap image stays a short Dockerfile (static nix, certs, env), so
+there's nothing for nix to build there either.
 
-You keep control of freshness, since your `flake.lock` pins the `ramekin`
-input like any other.
+Reasons to grow ramekin's flake later, none of which apply yet: a second
+person wants a ready-made harness (`lib.mkHarness`), the harness flake in
+dotfiles gets repetitive, or the image needs pinning tighter than a
+Dockerfile gives.
 
 ## Rex inside the container
 
@@ -307,8 +297,10 @@ becomes the **only** path from agent to host:
 
 ## Integrations
 
-Each agent's ramekin-specific setup ships as a package from ramekin's
-flake, picked up by `mkHarness`:
+Each agent's ramekin-specific setup is embedded in the `ramekin` binary,
+like `ramekin-prompt.md`, and mounted read-only into each session at the
+place the agent loads it from. That keeps it in step with the CLI without
+packaging anything:
 
 - **A Claude plugin.** The `ramekin mcp` server entry, an OSC 7501 status
   hook, and the ramekin skill. Today `skills/ramekin/SKILL.md` still
@@ -353,8 +345,7 @@ Each step is useful on its own:
 1. **Agent adapters.** Move the `Agent` enum, the state policies, and the
    prompt flag into data, and the Claude managed settings out of the image
    into a session mount. No behavior change for pi and Claude.
-2. **Nix environment.** As in `nix-redesign.md`, plus the nix-built image
-   and ramekin's own flake outputs.
+2. **Nix environment.** As in `nix-redesign.md`.
 3. **Rex verification.** Per-host trust from superlogical, then the
    client-edge requirements and the Apple networking tested against a
    real Rex before building anything on them.
