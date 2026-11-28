@@ -1,0 +1,364 @@
+# Reshaping ramekin
+
+Status: proposed (2026-11). Nothing is implemented. This doc ties together
+[`nix-redesign.md`](nix-redesign.md) and [`broker.md`](broker.md), which
+were designed separately, and changes how Rex fits. The Rex details come
+from Rex's public docs and haven't been tested against a running Rex.
+
+## Summary
+
+Ramekin becomes **a sandbox plus a channel**. Nix supplies everything
+inside the sandbox. Agents plug in as adapters. A Rex server runs *inside*
+the sandbox, so agents get Rex's full power without reaching the host, and
+your Mac's Rex app connects to it as a remote. The broker shrinks to the
+things that actually have to cross to the host: the outbox, plans, and
+later host services.
+
+## Where ramekin is today
+
+It does four jobs:
+
+1. **Provisioning.** `assets/Dockerfile` resolves latest releases with curl
+   and jq, hardcodes aarch64, builds git from source, and npm-installs both
+   agents. A repo can add `.ramekin/Dockerfile` on top.
+2. **Sandboxing.** KDL layers, profiles, mounts and masks, persistence
+   policies, caches, and the Docker/Apple runtime seam.
+3. **Agent adapters, hardcoded.** The `Agent` enum in `src/config.rs` holds
+   each agent's config allowlist and container paths, `AgentState` in
+   `src/main.rs` holds its persistence policy, `agent_command` holds its
+   prompt flag, and the image bakes in Claude's bypass-mode managed
+   settings.
+4. **Talking back to you.** The outbox is a directory. The broker is
+   designed but not built.
+
+The nix redesign takes over job 1. This doc is about 3 and 4, and about
+where Rex sits.
+
+## Shape
+
+```
+host (Mac)                                   container
+----------                                   ---------
+Rex.app ──http 127.0.0.1:<port>──────────>  rex server (main process)
+                                               ├─ pane: agent (pi | claude | …)
+                                               ├─ panes the agent opens
+                                               └─ rex CLI, REX_SERVER set
+ramekin run (supervisor)
+  ├─ broker <──/run/ramekin/broker.sock──── ramekin mcp | ramekin call
+  │    ├─ outbox
+  │    └─ plans (later), host services (later)
+  └─ teardown when the container exits
+nix store volume ──read-only /nix─────────>  harness devShell over project devShell
+```
+
+## Agents as adapters
+
+Pi and Claude stay the defaults, but adding another agent to experiment
+with should be a config change, not a code change. With nix supplying the
+binaries, what ramekin knows about an agent reduces to five things:
+
+| Piece | pi | claude |
+|---|---|---|
+| Command | `pi` | `claude` |
+| Prompt | `--append-system-prompt <text>` | `--append-system-prompt-file <path>` |
+| Host config allowlist | `~/.pi/agent/{AGENTS.md,settings.json,…}` | `~/.claude/{CLAUDE.md,settings.json,…}` |
+| State policy | ephemeral, keep `auth.json`, `models-store.json`, per-repo `sessions/` | persistent, discard `statsig/`, `todos/`, … |
+| Unattended mode | none needed | managed settings file + `IS_SANDBOX=1` |
+
+These become an `agent` definition. The two built-in ones are compiled in,
+and the user layer can add more:
+
+```kdl
+// ~/.config/ramekin/agents.kdl. Illustrative: the flags and paths
+// are placeholders, not any real agent's.
+agent "newagent" {
+    command "newagent"
+    prompt file="--system-prompt-file"      // or string="--flag"
+    config "~/.newagent" {
+        "AGENTS.md"
+        "config.toml"
+    }
+    state "persist" {
+        discard "log"
+    }
+    args { "--no-confirm" }                 // its unattended mode
+}
+```
+
+- `state "ephemeral" { keep … }` and `state "persist" { discard … }` are
+  the two existing policies, now data instead of code. The teardown
+  logging of discarded writes works the same for any agent.
+- Unattended mode is `env`, `args`, and `file` entries the session mounts.
+  Claude's managed settings move out of the image into a session-mounted
+  `/etc/claude-code/managed-settings.json`, so the image stops knowing
+  about any particular agent.
+- **`agent` is a user-layer-only node.** An adapter names host paths to
+  mount, so a repo defining one would be R1 (a repo granting itself host
+  access) again. A repo can still *select* a profile whose agent the user
+  defined.
+- Profiles keep picking the agent, as they do now.
+
+The binary for a new agent comes from the harness flake, like pi's and
+Claude's.
+
+## Environment
+
+The nix redesign stands as written: a bootstrap image, a harness flake on
+the host, the repo's own flake for its toolchain, two-phase sessions with
+a read-only `/nix`. Two changes:
+
+- **The image is built by nix.** `dockerTools.streamLayeredImage` from
+  ramekin's own flake, loaded into the runtime with `docker load` or
+  `container image load`. `assets/Dockerfile` goes away completely.
+- **Ramekin's own flake grows.** The nix redesign had it ship almost
+  nothing. It would now export:
+  - `packages.ramekin` for the host and Linux (the in-container client),
+  - `packages.image`, the bootstrap image,
+  - `packages.claude-plugin` and `packages.pi-extension` (see
+    [Integrations](#integrations)),
+  - `lib.mkHarness`, so the harness flake in dotfiles is a few lines:
+
+```nix
+{
+  inputs.ramekin.url = "github:kejadlen/ramekin";
+  inputs.project.url = "github:kejadlen/ramekin?dir=nix/empty-project";
+  outputs = { ramekin, project, ... }: ramekin.lib.mkHarness {
+    inherit project;
+    agents = p: [ p.pi p.claude-code ];
+    tools = p: [ p.git p.jujutsu p.ripgrep p.difftastic p.rex ];
+  };
+}
+```
+
+You keep control of freshness, since your `flake.lock` pins the `ramekin`
+input like any other.
+
+## Rex inside the container
+
+### Why
+
+The merged broker design exists because Rex's socket is full control of
+the host account and has no scoped access. A Rex server inside the
+container doesn't have that problem: full control of it is control of the
+sandbox, which the agent already has. So the agent can use the real `rex`
+CLI (`split`, `run`, `capture`, `wait`, `events`, `do`) with no broker, no
+pane-ownership rules, and no `docker exec` panes. The Rex service in
+`broker.md` is dropped.
+
+It also makes Rex where sessions live. Each session is a remote host in
+your Rex app, with its own tabs, status, and history.
+
+### The process
+
+The container's main process is the Rex server, started by ramekin:
+
+```sh
+rex server run \
+  --listen unix:///run/rex/server.sock \
+  --extra-listen http://0.0.0.0:7297 --allow-anonymous \
+  --no-fs \
+  --restore=false \
+  --exit-empty \
+  --state-dir /root/.ramekin/rex \
+  --config /root/.ramekin/rex/init.lua \
+  --max-sessions 8 --max-windows 16 --max-panes 32
+```
+
+Then it opens the first session running the agent's command, via
+`rex new ramekin -- <agent command>` once the socket is up.
+
+- `--exit-empty` ends the server when the last session closes, which
+  stops the container and triggers teardown. The agent exiting no longer
+  ends the session by itself if the agent left other panes open. That's
+  deliberate.
+- `--no-fs` turns off `rex cp`'s file block. See [the client
+  edge](#the-client-edge).
+- `--restore=false` because the container is fresh each session and
+  saved commands can hold secrets. Restoring across sessions is an open
+  question.
+- `init.lua` is generated by ramekin into the session dir and mounted
+  read-only. It can bring in your Rex config (`~/.config/rex`, read-only)
+  for keybindings and look. `rex config reload` is refused over remote
+  connections, but it works from inside the container, which is fine
+  because the file is read-only.
+
+The Linux `rex` binary comes from the harness flake. Rex ships a Nix flake,
+but the Linux server is still tester-only and fetching it needs
+`REX_PACKAGE_TOKEN`. The token belongs to the *build* phase only, as a
+build-container secret, never in the agent container.
+
+### Connecting from the Mac
+
+Rex has no auth of its own. It trusts whoever can reach a listener. So the
+listener is plain HTTP with `--allow-anonymous`, and reach is controlled
+by the network:
+
+- The port is published to the host's `127.0.0.1` on a random port, never
+  to `0.0.0.0`.
+- **Each session gets its own network**, so one session's container can't
+  reach another's Rex server. Compose already makes a network per project
+  under Docker. Apple's runtime needs checking.
+- Any process on your Mac can reach localhost. That only reaches the
+  sandbox, so it's accepted.
+
+ramekin registers the session with `rex hosts add ramekin-<slug>
+http://127.0.0.1:<port>` and opens it in the app. SSH and the Tailscale
+options don't fit. SSH needs sshd in every container, and built-in
+Tailscale needs an auth key next to the agent. Tailscale is the natural
+fit for remote sessions later (checking in from the iOS app), with the key
+in the build phase or a sidecar.
+
+### Session lifecycle
+
+Today `ramekin run` attaches your terminal, and teardown runs when the
+agent exits. With Rex, the session's UI is in the Rex app, and Rex sessions
+outlive their client. So:
+
+- `ramekin run` becomes a **foreground supervisor** in the terminal where
+  you ran it. It starts the container and the broker, opens the session in
+  Rex, logs broker calls and status, and runs teardown (outbox, discarded
+  writes) when the container exits. Ctrl-C stops the session.
+- `ramekin ls`, `ramekin attach <slug>` (reopen in Rex), and
+  `ramekin stop <slug>` manage running sessions.
+- Without Rex, or with `frontend "terminal"` in KDL, ramekin keeps today's
+  behavior: no Rex server, terminal attached to the agent. That's also the
+  fallback if [the client edge](#the-client-edge) can't be made safe.
+
+### The client edge
+
+This is the new risk. Your Mac's Rex app is now a client of a server the
+agent controls. From Rex's docs, a server or a program in one of its panes
+can ask the client to:
+
+- **Open URLs and files on the Mac** (`rex open`, `client.url.open`). A
+  file is downloaded through the terminal and opened in its default app.
+  That's a path from the agent to running something on the Mac (a
+  `.command` file opens Terminal and runs it).
+- **Forward ports** (`rex forward`, `client.host.forward_port`). Depending
+  on direction, this could expose the Mac's localhost services to the
+  container.
+- **Run client actions** via `client.perform`, which the client "may
+  decline". The client can also receive keybindings and actions from the
+  server's config, which you then trigger by pressing a key.
+- **Notify** via OSC 9/777, gated by the "Terminal notifications" setting.
+- **Launch apps through links**, gated by "Links that open apps"
+  (ask/always/never).
+
+The Mac app's **Remote Control** setting ("Let Rex and other clients
+perform actions in this app") is probably the gate for `client.perform`,
+but the docs don't say so, or whether it can be set per host. OSC 52
+clipboard handling isn't documented.
+
+Requirements before this ships, verified against a real Rex:
+
+1. Opening files, opening URLs, forwarding ports, and `client.perform`
+   from a ramekin host are refused, either per host or because Remote
+   Control is off. If that can only be set globally, decide whether you
+   can live with it off.
+2. OSC 52 clipboard writes from a ramekin host are refused or prompt.
+3. `--no-fs` actually blocks `rex cp` in both directions.
+4. Server-pushed keybindings can't bind a key to a client action that
+   step 1 would otherwise refuse.
+
+If 1 can't be met, use the terminal frontend and keep the broker's Rex
+service as the way to reach your real Rex.
+
+Agent status (OSC 7501) keeps working with no special support, because the
+agent's pane is a Rex pane now.
+
+## The channel
+
+The broker stays as designed, MCP over a session socket with the
+in-container `ramekin mcp` and `ramekin call`, minus the Rex service. It
+becomes the **only** path from agent to host:
+
+- **Outbox → broker tool.** `outbox_report { name, markdown }` replaces
+  writing files into `/root/.ramekin/outbox`. Reports land in the same
+  host dir and `ramekin outbox` is unchanged. The broker can cap size and
+  count, and log each report. During migration, both work.
+- **Plans** are as written in `broker.md`, later or never.
+- **Later host services** would be things only the host can do and that
+  the in-container Rex can't, like notifying your phone or opening a URL
+  after you approve it. Each needs its own threat-model entry.
+
+## Integrations
+
+Each agent's ramekin-specific setup ships as a package from ramekin's
+flake, picked up by `mkHarness`:
+
+- **A Claude plugin.** The `ramekin mcp` server entry, an OSC 7501 status
+  hook, and the ramekin skill. Today `skills/ramekin/SKILL.md` still
+  documents `outbox diff` and `apply`, which were removed. Versioning the
+  skill with the CLI fixes that kind of drift.
+- **A pi extension.** The same broker tools as pi tools (wrapping the
+  broker socket, replacing `ramekin call` instructions in the prompt),
+  plus status.
+- **Other agents** get `ramekin call` and the prompt, and an integration
+  if they turn out to be worth one.
+
+`ramekin-prompt.md` shrinks to what's true for every agent: the workspace,
+the read-only store, the flake for missing tools, and the broker.
+
+## Threat model delta
+
+Against `../threat-model.md` plus the deltas in the other two idea docs:
+
+- **New: the client edge (X1).** A hijacked agent drives the Mac's Rex app
+  through its server: opening files and URLs, forwarding ports, client
+  actions, misleading panes. **Open** until the four requirements above
+  are verified. The terminal frontend avoids it.
+- **New: cross-session Rex access (X2).** Another session's container
+  reaches this session's anonymous Rex server. **Mitigated** by one network
+  per session and publishing only to host localhost. Needs checking under
+  Apple.
+- **New: the Rex package token (X3).** `REX_PACKAGE_TOKEN` leaking from the
+  build phase. **Mitigated** by keeping it out of the agent container.
+  Same shape as R11, which the nix redesign removes.
+- **Removed: the broker's Rex service.** Its entries (pane clutter, panes
+  that look like yours) move into X1, as panes in a separate host window
+  labeled with the session.
+- **Narrowed: R1.** `agent` adapters are user-layer-only, so a repo can't
+  define one that mounts host paths.
+- **Narrowed: R6.** Outbox reports go through a capped broker tool instead
+  of free-form files.
+
+## Sequencing
+
+Each step is useful on its own:
+
+1. **Agent adapters.** Move the `Agent` enum, the state policies, and the
+   prompt flag into data, and the Claude managed settings out of the image
+   into a session mount. No behavior change for pi and Claude.
+2. **Nix environment.** As in `nix-redesign.md`, plus the nix-built image
+   and ramekin's own flake outputs.
+3. **Rex verification.** Test the client-edge requirements and the Apple
+   networking against a real Rex before building anything on them.
+4. **Rex frontend.** The server as the main process, the supervisor,
+   `ls`/`attach`/`stop`, and the `frontend` KDL node.
+5. **Broker core with the outbox on it.**
+6. **The Claude plugin and pi extension.**
+7. **Plans and host services,** if wanted.
+
+Steps 1 and 2 don't depend on the Rex answers. If step 3 fails, skip 4 and
+build the broker's Rex service from `broker.md` instead.
+
+## Open questions
+
+1. **Remote Control's scope.** Does it gate `client.perform`, `rex open`,
+   and port forwards, and can it be set per host? Everything in the client
+   edge depends on this.
+2. **Attaching from the CLI.** Is there a way for ramekin to open a remote
+   host's session in the Mac app (a URL scheme, `rex do -C`, or the
+   `hosts add` side effect)? The docs don't say.
+3. **Apple networking.** Can Apple containers get a network each, and can a
+   port be published to host localhost only?
+4. **Restoring across sessions.** Rex can restore Claude and pi with the
+   Program Resume Protocol. Is resuming yesterday's session in a fresh
+   container worth persisting the Rex state dir per repo, given saved
+   commands are plain text?
+5. **Adapter edges.** Agents that need a writable config dir, or that read
+   config from the workspace in odd places. Find out when adding the
+   third agent.
+6. **Supervisor vs. daemon.** Is a foreground supervisor per session
+   acceptable, or should ramekin run one background process for all
+   sessions?
