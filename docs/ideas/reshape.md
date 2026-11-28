@@ -266,8 +266,15 @@ Requirements before this ships, verified against a real Rex:
 4. Server-pushed keybindings can't bind a key to a client action that
    step 1 would otherwise refuse.
 
-If 1 can't be met, use the terminal frontend and keep the broker's Rex
-service as the way to reach your real Rex.
+Disabling Remote Control isn't acceptable, since you use it for your own
+scripts and agents. And it's global, so leaving it on means any connected
+server's CLI can drive the app. **Decision (2026-11-28): ask superlogical
+for a per-host Remote Control (or a per-host trust level covering client
+actions, opening URLs and files, port forwards, and clipboard writes).**
+The Rex frontend waits on that. If it doesn't come, the fallbacks are the
+terminal frontend with the broker's Rex service, or a filtering proxy in
+ramekin that drops client-action requests (fragile, since Rex's protocol
+is undocumented).
 
 Agent status (OSC 7501) keeps working with no special support, because the
 agent's pane is a Rex pane now.
@@ -337,8 +344,9 @@ Each step is useful on its own:
    into a session mount. No behavior change for pi and Claude.
 2. **Nix environment.** As in `nix-redesign.md`, plus the nix-built image
    and ramekin's own flake outputs.
-3. **Rex verification.** Test the client-edge requirements and the Apple
-   networking against a real Rex before building anything on them.
+3. **Rex verification.** Per-host trust from superlogical, then the
+   client-edge requirements and the Apple networking tested against a
+   real Rex before building anything on them.
 4. **Rex frontend.** The server as the main process, the supervisor,
    `ls`/`attach`/`stop`, and the `frontend` KDL node.
 5. **Broker core with the outbox on it.**
