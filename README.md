@@ -106,6 +106,33 @@ A new repo's `~/.claude.json` starts as a copy of `agents/claude.json` if one ex
 
 On teardown, ramekin logs anything else the agent wrote to its config dir before discarding it, so a path that deserves persistence gets noticed rather than silently vanishing. Known caches and scratch (Claude's `statsig/`, `todos/`, `shell-snapshots/`, `debug/`) are discarded without being logged.
 
+### Custom agents
+
+The user layer can define more agents, or redefine `pi` or `claude` by name, and a profile runs one with `agent "<name>"`:
+
+```kdl
+// ~/.config/ramekin/agents.kdl
+agent "newagent" {
+    command "newagent"                     // defaults to the agent's name
+    prompt-flag "--system-prompt-file"     // takes the rendered ramekin prompt's path
+    config "~/.newagent" target="/root/.newagent" {   // target defaults to the host dir
+        "AGENTS.md"                        // the read-only config allowlist
+        "config.toml"
+    }
+    state {                                // see Persistence
+        global "auth.json"
+        per-repo "sessions/" "/root/.newagent.json"
+        junk "cache/"
+    }
+}
+
+profile "new" {
+    agent "newagent"
+}
+```
+
+Only the user layer can define an agent: an agent mounts host paths and decides what persists outside the workspace, so a cloned repo's `.ramekin/config.kdl` can't. The agent's binary has to exist in the image; until the nix environment lands, install it from a project `.ramekin/Dockerfile`. `ramekin config` lists the known agents and where each came from.
+
 ### Volume mounts
 
 Mount configuration merges across layers, lowest to highest precedence:

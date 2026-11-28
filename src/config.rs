@@ -169,14 +169,6 @@ impl Agent {
     pub fn builtins() -> Vec<Self> {
         vec![Self::pi(), Self::claude()]
     }
-
-    /// Look up a built-in agent by name.
-    pub fn builtin(name: &str) -> Result<Self> {
-        Self::builtins()
-            .into_iter()
-            .find(|agent| agent.name == name)
-            .ok_or_else(|| miette!("unknown agent `{name}` (expected `pi` or `claude`)"))
-    }
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -195,7 +187,9 @@ impl fmt::Display for Agent {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
     pub name: String,
-    pub agent: Agent,
+    /// The name of the agent this profile runs, resolved against the known
+    /// agents once every layer has loaded.
+    pub agent: String,
     pub env: Vec<EnvVar>,
     pub mounts: Vec<Mount>,
     pub args: Vec<String>,
@@ -210,7 +204,7 @@ impl Profile {
             .into_iter()
             .map(|agent| Self {
                 name: agent.name.clone(),
-                agent,
+                agent: agent.name,
                 env: Vec::new(),
                 mounts: Vec::new(),
                 args: Vec::new(),
@@ -346,17 +340,22 @@ pub struct ScopedConfig {
     /// Every known profile (builtin trivial ones plus KDL definitions),
     /// merged by name — later layers take the whole definition.
     pub profiles: BTreeMap<String, ScopedValue<Profile>>,
+    /// Every known agent (the builtins plus user-layer definitions),
+    /// merged by name like profiles.
+    pub agents: BTreeMap<String, ScopedValue<Agent>>,
     /// The layer that selected the active profile, or `None` for `-p`.
     pub selected_by: Option<Scope>,
     /// The active profile.
     pub profile: Profile,
+    /// The active profile's agent.
+    pub agent: Agent,
     /// The container runtime, from the highest layer that names one.
     pub runtime: ScopedValue<Runtime>,
 }
 
 impl ScopedConfig {
     pub fn agent(&self) -> &Agent {
-        &self.profile.agent
+        &self.agent
     }
 }
 
@@ -453,6 +452,18 @@ impl ScopedConfig {
         // mounts resolve only once one is selected, far from the file it
         // came from.
         let mut profile_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut agents: BTreeMap<String, ScopedValue<Agent>> = Agent::builtins()
+            .into_iter()
+            .map(|agent| {
+                (
+                    agent.name.clone(),
+                    ScopedValue {
+                        scope: Scope::Binary,
+                        value: agent,
+                    },
+                )
+            })
+            .collect();
         let mut selection = (DEFAULT_PROFILE.to_string(), Some(Scope::Binary));
         let mut runtime = ScopedValue {
             scope: Scope::Binary,
@@ -471,6 +482,15 @@ impl ScopedConfig {
                     ScopedValue {
                         scope: builder.scope,
                         value: profile.clone(),
+                    },
+                );
+            }
+            for agent in &builder.agents {
+                agents.insert(
+                    agent.name.clone(),
+                    ScopedValue {
+                        scope: builder.scope,
+                        value: agent.clone(),
                     },
                 );
             }
@@ -497,13 +517,28 @@ impl ScopedConfig {
                      known profiles: {known}",
                 )
             })?;
+        let agent = agents
+            .get(&profile.agent)
+            .map(|sv| sv.value.clone())
+            .ok_or_else(|| {
+                let known = agents.keys().cloned().collect::<Vec<_>>().join(", ");
+                let file = profile_files
+                    .get(&profile.name)
+                    .map_or(String::new(), |f| format!("{}: ", f.display()));
+                miette!(
+                    "{file}profile `{}` runs agent `{}`, which is not defined; \
+                     known agents: {known}",
+                    profile.name,
+                    profile.agent,
+                )
+            })?;
 
         // The binary layer's agent-config mounts depend on the resolved
         // agent, so the layer is assembled only now.
         let mut layers = vec![ConfigLayer {
             scope: Scope::Binary,
             path: None,
-            mounts: binary_mounts(&profile.agent),
+            mounts: binary_mounts(&agent),
             env: Vec::new(),
             caches: Vec::new(),
         }];
@@ -523,8 +558,10 @@ impl ScopedConfig {
         let config = Self {
             layers,
             profiles,
+            agents,
             selected_by,
             profile,
+            agent,
             runtime,
         };
         config.check_configured_mount_sources(&profile_files)?;
@@ -689,6 +726,8 @@ struct LayerBuilder {
     /// File each profile was defined in, for error attribution when the
     /// profile is selected and one of its mounts is missing on the host.
     profile_files: BTreeMap<String, PathBuf>,
+    agents: Vec<Agent>,
+    agent_names: BTreeSet<String>,
     caches: Vec<Cache>,
     cache_names: BTreeSet<CacheName>,
     selection: Option<String>,
@@ -707,6 +746,8 @@ impl LayerBuilder {
             profiles: Vec::new(),
             profile_names: BTreeSet::new(),
             profile_files: BTreeMap::new(),
+            agents: Vec::new(),
+            agent_names: BTreeSet::new(),
             caches: Vec::new(),
             cache_names: BTreeSet::new(),
             selection: None,
@@ -760,6 +801,26 @@ impl LayerBuilder {
             self.profile_files
                 .insert(profile.name.clone(), file.to_path_buf());
             self.profiles.push(profile);
+        }
+        for agent in raw.agents {
+            // An agent mounts host paths and decides what persists outside
+            // the workspace, so a committed project config can't define one
+            // (R1): cloning a repo must not reach into the host's home.
+            ensure!(
+                self.scope != Scope::Project,
+                "{}: agent `{}` can only be defined in the user layer \
+                 (~/.config/ramekin/), since an agent mounts host paths",
+                file.display(),
+                agent.name,
+            );
+            ensure!(
+                self.agent_names.insert(agent.name.clone()),
+                "{}: agent `{}` is defined twice in the {} layer",
+                file.display(),
+                agent.name,
+                self.scope,
+            );
+            self.agents.push(agent);
         }
         for cache in raw.caches {
             ensure!(
@@ -817,6 +878,7 @@ struct RawConfig {
     env: Vec<EnvVar>,
     caches: Vec<Cache>,
     profiles: Vec<Profile>,
+    agents: Vec<Agent>,
     selections: Vec<String>,
     runtimes: Vec<Runtime>,
 }
@@ -849,6 +911,7 @@ fn parse_config(content: &str) -> Result<RawConfig> {
                 ProfileNode::Definition(profile) => raw.profiles.push(*profile),
                 ProfileNode::Selection(name) => raw.selections.push(name),
             },
+            "agent" => raw.agents.push(parse_agent(node)?),
             other => {
                 bail!("unknown config node `{other}`");
             }
@@ -884,7 +947,7 @@ fn parse_profile(node: &KdlNode) -> Result<ProfileNode> {
     let mut args = Vec::new();
     for child in children.nodes() {
         match child.name().value() {
-            "agent" => agent = Some(Agent::builtin(&single_string_arg(child)?)?),
+            "agent" => agent = Some(single_string_arg(child)?),
             "env" => env.extend(parse_env(child)?),
             "mounts" => mounts.extend(parse_mounts(child)?),
             "args" => args.extend(parse_args(child)?),
@@ -895,13 +958,190 @@ fn parse_profile(node: &KdlNode) -> Result<ProfileNode> {
     }
 
     Ok(ProfileNode::Definition(Box::new(Profile {
-        agent: agent
-            .ok_or_else(|| miette!("profile `{name}` is missing `agent` (`pi` or `claude`)"))?,
+        agent: agent.ok_or_else(|| {
+            miette!("profile `{name}` is missing `agent` (such as `pi` or `claude`)")
+        })?,
         name,
         env,
         mounts,
         args,
     })))
+}
+
+/// Parse an `agent "name" { ... }` definition:
+///
+/// ```kdl
+/// agent "newagent" {
+///     command "newagent"
+///     prompt-flag "--system-prompt-file"
+///     config "~/.newagent" target="/root/.newagent" {
+///         "AGENTS.md"
+///     }
+///     state {
+///         global "auth.json"
+///         per-repo "sessions/"
+///         junk "cache/"
+///     }
+/// }
+/// ```
+///
+/// `command` defaults to the name, and `target` to the host dir with `~`
+/// mapped to the container home. Session files stay builtin-only: they
+/// exist for settings ramekin itself must force, like Claude's managed
+/// settings.
+fn parse_agent(node: &KdlNode) -> Result<Agent> {
+    let name =
+        single_string_arg(node).map_err(|_| miette!("`agent` takes exactly one string name"))?;
+    ensure!(
+        !name.is_empty() && !name.contains('/') && !name.starts_with('.'),
+        "agent `{name}`: a name can't be empty, contain `/`, or start with `.`, \
+         since it names the agent's state directory"
+    );
+    let Some(children) = node.children() else {
+        bail!("agent `{name}` needs a definition block; select an agent through a profile");
+    };
+
+    let mut command = None;
+    let mut prompt_flag = None;
+    let mut config = None;
+    let mut state = StatePolicy {
+        global: Vec::new(),
+        per_repo: Vec::new(),
+        junk: Vec::new(),
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "command" => command = Some(single_string_arg(child)?),
+            "prompt-flag" => prompt_flag = Some(single_string_arg(child)?),
+            "config" => config = Some(parse_agent_config(&name, child)?),
+            "state" => state = parse_state(&name, child)?,
+            other => {
+                bail!("unknown `agent` field `{other}`");
+            }
+        }
+    }
+
+    let (host_config_dir, container_config_dir, config_allowlist) =
+        config.ok_or_else(|| miette!("agent `{name}` is missing `config`"))?;
+    Ok(Agent {
+        command: command.unwrap_or_else(|| name.clone()),
+        prompt_flag: prompt_flag
+            .ok_or_else(|| miette!("agent `{name}` is missing `prompt-flag`"))?,
+        host_config_dir,
+        container_config_dir,
+        config_allowlist,
+        state,
+        session_files: Vec::new(),
+        name,
+    })
+}
+
+/// Parse an agent's `config "<host dir>" target="<container dir>" { ... }`,
+/// whose children name the allowlisted entries.
+fn parse_agent_config(agent: &str, node: &KdlNode) -> Result<(String, String, Vec<String>)> {
+    let mut host = None;
+    let mut target = None;
+    for entry in node.entries() {
+        let value = entry.value().as_string().ok_or_else(|| {
+            miette!(
+                "agent `{agent}`: `config` takes string values, got {}",
+                entry.value()
+            )
+        })?;
+        match entry.name().map(|n| n.value()) {
+            None if host.is_none() => host = Some(value.to_string()),
+            Some("target") if target.is_none() => target = Some(value.to_string()),
+            _ => {
+                bail!("agent `{agent}`: `config` takes a host dir and an optional `target`");
+            }
+        }
+    }
+    let host = host.ok_or_else(|| miette!("agent `{agent}`: `config` needs a host dir"))?;
+    let target = target.as_deref().unwrap_or(&host);
+    ensure!(
+        target.starts_with('/') || target == "~" || target.starts_with("~/"),
+        "agent `{agent}`: the config `target` must be an absolute container path \
+         (or start with `~`)"
+    );
+    let target = resolve_container_target(target, "");
+    let allowlist = match node.children() {
+        Some(children) => children
+            .nodes()
+            .iter()
+            .map(|child| {
+                ensure!(
+                    child.entries().is_empty() && child.children().is_none(),
+                    "agent `{agent}`: config entries are bare names"
+                );
+                let entry = child.name().value().to_string();
+                check_relative_entry(agent, &entry)?;
+                Ok(entry)
+            })
+            .collect::<Result<_>>()?,
+        None => Vec::new(),
+    };
+    Ok((host, target, allowlist))
+}
+
+/// Parse an agent's `state` block: `global`, `per-repo`, and `junk` nodes,
+/// each taking one or more paths.
+fn parse_state(agent: &str, node: &KdlNode) -> Result<StatePolicy> {
+    ensure!(
+        node.entries().is_empty(),
+        "agent `{agent}`: `state` takes a block, not values"
+    );
+    let mut state = StatePolicy {
+        global: Vec::new(),
+        per_repo: Vec::new(),
+        junk: Vec::new(),
+    };
+    for child in node.children().map(KdlDocument::nodes).unwrap_or_default() {
+        let list = match child.name().value() {
+            "global" => &mut state.global,
+            "per-repo" => &mut state.per_repo,
+            "junk" => &mut state.junk,
+            other => {
+                bail!("agent `{agent}`: unknown `state` field `{other}`");
+            }
+        };
+        ensure!(
+            child.children().is_none() && !child.entries().is_empty(),
+            "agent `{agent}`: `{}` takes inline paths",
+            child.name().value()
+        );
+        for entry in child.entries() {
+            ensure!(
+                entry.name().is_none(),
+                "agent `{agent}`: state paths are bare strings, not properties"
+            );
+            let path = entry.value().as_string().ok_or_else(|| {
+                miette!(
+                    "agent `{agent}`: state paths are strings, got {}",
+                    entry.value()
+                )
+            })?;
+            // Absolute paths name state outside the config dir, such as
+            // `/root/.claude.json`.
+            if !path.starts_with('/') {
+                check_relative_entry(agent, path)?;
+            }
+            ensure!(
+                !path.split('/').any(|part| part == ".."),
+                "agent `{agent}`: state path `{path}` can't contain `..`"
+            );
+            list.push(path.to_string());
+        }
+    }
+    Ok(state)
+}
+
+/// An entry under an agent's config dir must stay under it.
+fn check_relative_entry(agent: &str, entry: &str) -> Result<()> {
+    ensure!(
+        !entry.is_empty() && !entry.starts_with('/') && !entry.split('/').any(|part| part == ".."),
+        "agent `{agent}`: `{entry}` must be a path inside the agent's config dir"
+    );
+    Ok(())
 }
 
 /// Parse an `args` node: bare string entries passed verbatim to the agent
@@ -1198,6 +1438,7 @@ mod tests {
         ScopedConfig {
             layers,
             profiles: BTreeMap::new(),
+            agents: BTreeMap::new(),
             selected_by: Some(Scope::Binary),
             runtime: ScopedValue {
                 scope: Scope::Binary,
@@ -1205,11 +1446,12 @@ mod tests {
             },
             profile: Profile {
                 name: DEFAULT_PROFILE.into(),
-                agent: Agent::pi(),
+                agent: "pi".into(),
                 env: Vec::new(),
                 mounts: Vec::new(),
                 args: Vec::new(),
             },
+            agent: Agent::pi(),
         }
     }
 
@@ -1990,7 +2232,7 @@ mod tests {
         assert_eq!(raw.profiles.len(), 1);
         let p = &raw.profiles[0];
         assert_eq!(p.name, "claude-bedrock");
-        assert_eq!(p.agent, Agent::claude());
+        assert_eq!(p.agent, "claude");
         assert_eq!(p.env.len(), 2);
         assert_eq!(p.env[1].name, "AWS_PROFILE");
         assert_eq!(p.env[1].value, None);
@@ -2101,8 +2343,162 @@ mod tests {
 
     #[test]
     fn profile_with_unknown_agent_is_rejected() {
-        let result = parse_config(r#"profile "x" { agent "glm" }"#);
-        assert!(result.is_err());
+        let workspace = tempfile::tempdir().unwrap();
+        fs_err::create_dir_all(workspace.path().join(".ramekin")).unwrap();
+        fs_err::write(
+            workspace.path().join(".ramekin/config.kdl"),
+            "profile \"x\" { agent \"glm\" }\nprofile \"x\"\n",
+        )
+        .unwrap();
+        let err = ScopedConfig::load_from(None, workspace.path(), WS, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("agent `glm`"), "{msg}");
+        assert!(msg.contains("known agents: claude, pi"), "{msg}");
+    }
+
+    const NEWAGENT: &str = r#"
+        agent "newagent" {
+            prompt-flag "--system-prompt-file"
+            config "~/.newagent" {
+                "AGENTS.md"
+                "config.toml"
+            }
+            state {
+                global "auth.json"
+                per-repo "sessions/" "/root/.newagent.json"
+                junk "cache/"
+            }
+        }
+        profile "new" {
+            agent "newagent"
+        }
+    "#;
+
+    #[test]
+    fn parse_agent_definition() {
+        let raw = parse_config(NEWAGENT).unwrap();
+        assert_eq!(
+            raw.agents,
+            vec![Agent {
+                name: "newagent".into(),
+                command: "newagent".into(),
+                prompt_flag: "--system-prompt-file".into(),
+                host_config_dir: "~/.newagent".into(),
+                container_config_dir: "/root/.newagent".into(),
+                config_allowlist: strings(&["AGENTS.md", "config.toml"]),
+                state: StatePolicy {
+                    global: strings(&["auth.json"]),
+                    per_repo: strings(&["sessions/", "/root/.newagent.json"]),
+                    junk: strings(&["cache/"]),
+                },
+                session_files: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_agent_with_explicit_command_and_target() {
+        let raw = parse_config(
+            r#"
+            agent "x" {
+                command "x-cli"
+                prompt-flag "--prompt"
+                config "/opt/x" target="~/.x"
+            }
+            "#,
+        )
+        .unwrap();
+        let agent = &raw.agents[0];
+        assert_eq!(agent.command, "x-cli");
+        assert_eq!(agent.container_config_dir, "/root/.x");
+        assert!(agent.config_allowlist.is_empty());
+        assert!(agent.state.global.is_empty());
+    }
+
+    #[test]
+    fn malformed_agents_are_rejected() {
+        for kdl in [
+            // Missing fields.
+            r#"agent "x" { config "~/.x" }"#,
+            r#"agent "x" { prompt-flag "--p" }"#,
+            // A bare `agent` is a profile field, not a selection.
+            r#"agent "x""#,
+            // Names that escape the state dir.
+            r#"agent "../x" { prompt-flag "--p"; config "~/.x" }"#,
+            r#"agent ".x" { prompt-flag "--p"; config "~/.x" }"#,
+            // A relative target has no workspace to resolve against.
+            r#"agent "x" { prompt-flag "--p"; config "~/.x" target="x" }"#,
+            // Entries that escape the config dir.
+            r#"agent "x" { prompt-flag "--p"; config "~/.x" { "../y" } }"#,
+            r#"agent "x" { prompt-flag "--p"; config "~/.x"; state { global "../y" } }"#,
+            r#"agent "x" { prompt-flag "--p"; config "~/.x"; state { per-repo "/root/../y" } }"#,
+            // Unknown fields.
+            r#"agent "x" { prompt-flag "--p"; config "~/.x"; model "y" }"#,
+            r#"agent "x" { prompt-flag "--p"; config "~/.x"; state { keep "y" } }"#,
+        ] {
+            assert!(parse_config(kdl).is_err(), "accepted: {kdl}");
+        }
+    }
+
+    #[test]
+    fn user_layer_agent_runs_through_a_profile() {
+        let home = tempfile::tempdir().unwrap();
+        fs_err::write(home.path().join("agents.kdl"), NEWAGENT).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let config =
+            ScopedConfig::load_from(Some(home.path()), workspace.path(), WS, Some("new")).unwrap();
+        assert_eq!(config.agent().name, "newagent");
+        assert_eq!(config.agents.get("newagent").unwrap().scope, Scope::User);
+        assert_eq!(config.agents.get("pi").unwrap().scope, Scope::Binary);
+    }
+
+    #[test]
+    fn user_layer_can_redefine_a_builtin_agent() {
+        let home = tempfile::tempdir().unwrap();
+        fs_err::write(
+            home.path().join("config.kdl"),
+            r#"
+            agent "pi" {
+                prompt-flag "--append-system-prompt"
+                config "~/.pi/agent" { "AGENTS.md" }
+            }
+            "#,
+        )
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let config =
+            ScopedConfig::load_from(Some(home.path()), workspace.path(), WS, None).unwrap();
+        // The builtin `pi` profile picks up the user's definition by name.
+        assert_eq!(config.agent().config_allowlist, vec!["AGENTS.md"]);
+        assert_eq!(config.agents.get("pi").unwrap().scope, Scope::User);
+    }
+
+    #[test]
+    fn project_layer_cannot_define_an_agent() {
+        let workspace = tempfile::tempdir().unwrap();
+        fs_err::create_dir_all(workspace.path().join(".ramekin")).unwrap();
+        fs_err::write(workspace.path().join(".ramekin/config.kdl"), NEWAGENT).unwrap();
+        let err = ScopedConfig::load_from(None, workspace.path(), WS, None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("only be defined in the user layer"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn agent_defined_twice_in_the_user_layer_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        fs_err::write(home.path().join("a.kdl"), NEWAGENT).unwrap();
+        fs_err::write(
+            home.path().join("b.kdl"),
+            r#"agent "newagent" { prompt-flag "--p"; config "~/.n" }"#,
+        )
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let err =
+            ScopedConfig::load_from(Some(home.path()), workspace.path(), WS, None).unwrap_err();
+        assert!(err.to_string().contains("defined twice"), "{err}");
     }
 
     #[test]
