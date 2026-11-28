@@ -143,7 +143,8 @@ container doesn't have that problem: full control of it is control of the
 sandbox, which the agent already has. So the agent can use the real `rex`
 CLI (`split`, `run`, `capture`, `wait`, `events`, `do`) with no broker, no
 pane-ownership rules, and no `docker exec` panes. The Rex service in
-`broker.md` is dropped.
+`broker.md` is dropped once this lands. Until then it's the interim path
+(see [the client edge](#the-client-edge)).
 
 It also makes Rex where sessions live. Each session is a remote host in
 your Rex app, with its own tabs, status, and history.
