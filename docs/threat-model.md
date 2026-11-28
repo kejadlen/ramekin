@@ -117,11 +117,11 @@ The container has unrestricted egress, so anything the agent can read can leave.
 
 ### R5: One repo's Claude session contaminates every other repo's
 
-Claude's state persists by default. `~/.claude` and `~/.claude.json` mount read-write from `$XDG_DATA_HOME/ramekin/agents/` and are shared by every repo; only the allowlisted host config entries (`CLAUDE.md`, `settings.json`, `skills/`, `agents/`, `commands/`, `hooks/`) sit on top read-only. A hijacked session in one repo can read every other repo's transcripts under `~/.claude/projects/`. It can also add a user-scope `mcpServers` entry to `~/.claude.json`, which launches a command in every later Claude session in every repo.
+Claude's config dir is fresh each session, but some of its persisted state is shared: `.credentials.json`, `history.jsonl` and `plugins/` mount read-write from `$XDG_DATA_HOME/ramekin/agents/claude/` and are shared by every repo. Transcripts under `projects/` and `~/.claude.json`, with its user-scope `mcpServers`, are per repo. A hijacked session in one repo can still read every other repo's prompts in `history.jsonl`, or install a plugin that loads in every later session.
 
 Pi is better isolated, because its sessions are per repo, but its global `auth.json` and `models-store.json` are writable from every session.
 
-The shared state is deliberate: auth and onboarding must survive switching repos. Splitting `projects/` per repo would close the transcript leak. Closing the MCP vector needs either a per-repo `~/.claude.json` or a check at session start that flags new `mcpServers` entries.
+Auth has to be shared so it survives switching repos. Closing the plugin vector needs per-repo `plugins/`, or a check at session start that flags new plugins.
 
 ### R6: Outbox reports carry attacks to the host
 

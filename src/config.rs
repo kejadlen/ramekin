@@ -51,7 +51,53 @@ pub struct Agent {
     /// credentials, transcripts, caches. Skip-if-missing makes
     /// over-inclusion cheap.
     pub config_allowlist: Vec<String>,
+    /// What of the agent's container config dir survives a session.
+    pub state: StatePolicy,
+    /// Files ramekin writes into each session and mounts read-only, such
+    /// as settings that put the agent in unattended mode.
+    pub session_files: Vec<SessionFile>,
 }
+
+/// How an agent's state persists across sessions. Every agent gets a
+/// fresh, empty config dir per session, discarded on teardown, with an
+/// allowlist bound on top. A write outside the allowlist vanishes, and the
+/// teardown report logs it unless it's known junk, so a path that deserves
+/// persistence gets noticed.
+///
+/// Entries name files, or dirs with a trailing `/`, relative to the agent's
+/// container config dir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatePolicy {
+    /// Paths that persist across every repo, under
+    /// `$XDG_DATA_HOME/ramekin/agents/<name>/`. An absolute container path
+    /// (state outside the config dir) lives beside that dir instead, named
+    /// without its leading dot: `/root/.claude.json` → `agents/claude.json`.
+    pub global: Vec<String>,
+    /// Paths that persist per repo, under `$XDG_DATA_HOME/ramekin/repos/<slug>/`,
+    /// with absolute container paths named as in `global`. A per-repo file
+    /// missing from a new repo starts as a copy of the global one at the
+    /// same name, if there is one.
+    pub per_repo: Vec<String>,
+    /// Paths the agent writes that are known caches and scratch: discarded
+    /// like any other unlisted write, but not reported.
+    pub junk: Vec<String>,
+}
+
+/// A file written into the session dir and mounted read-only at `target`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFile {
+    pub target: String,
+    pub contents: String,
+}
+
+/// Claude's managed settings: bypass-permissions mode, without the
+/// once-per-machine acceptance dialog. Managed settings is the highest tier,
+/// so this overrides whatever's in the mounted host `~/.claude`. The
+/// container is the sandbox, so prompting is redundant.
+pub const CLAUDE_MANAGED_SETTINGS: &str = include_str!("../assets/claude-managed-settings.json");
+
+/// Where Claude Code reads managed settings on Linux.
+pub const CLAUDE_MANAGED_SETTINGS_TARGET: &str = "/etc/claude-code/managed-settings.json";
 
 impl Agent {
     pub fn pi() -> Self {
@@ -72,6 +118,15 @@ impl Agent {
                 // Package clones named in settings.json; the host pi keeps them current.
                 "git",
             ]),
+            // Credentials and the model catalog cache persist globally, and
+            // session history per repo. Kept to what pi is known to write;
+            // anything else shows up in the teardown report as a candidate.
+            state: StatePolicy {
+                global: strings(&["auth.json", "models-store.json"]),
+                per_repo: strings(&["sessions/"]),
+                junk: Vec::new(),
+            },
+            session_files: Vec::new(),
         }
     }
 
@@ -93,6 +148,20 @@ impl Agent {
                 "commands",
                 "hooks",
             ]),
+            // OAuth credentials, prompt history, and installed plugins persist
+            // globally. Transcripts persist per repo, like pi's sessions, and
+            // so does `~/.claude.json`: it carries user-scope `mcpServers`,
+            // which would otherwise let one repo's session launch commands
+            // in every other repo's.
+            state: StatePolicy {
+                global: strings(&[".credentials.json", "history.jsonl", "plugins/"]),
+                per_repo: strings(&["projects/", "/root/.claude.json"]),
+                junk: strings(&["statsig/", "todos/", "shell-snapshots/", "debug/"]),
+            },
+            session_files: vec![SessionFile {
+                target: CLAUDE_MANAGED_SETTINGS_TARGET.into(),
+                contents: CLAUDE_MANAGED_SETTINGS.into(),
+            }],
         }
     }
 
@@ -1028,7 +1097,7 @@ fn optional_string_arg(node: &KdlNode) -> Result<Option<String>> {
 const STAPLES: &[&str] = &["~/.config/git", "~/.config/jj"];
 
 /// Pi's agent dir inside the container.
-pub const PI_AGENT_DIR: &str = "/root/.pi/agent";
+const PI_AGENT_DIR: &str = "/root/.pi/agent";
 
 /// Mounts compiled into the binary: staples plus the host's agent config for
 /// the active agent.

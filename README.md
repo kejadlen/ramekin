@@ -95,17 +95,16 @@ Config is immutable from inside the container by design: in-container edits fail
 
 ### Persistence
 
-The two agents get opposite persistence policies, chosen by failure mode.
+Both agents follow the same policy: ephemeral by default, allowlist what persists. Each session gets a fresh, empty writable config dir (`/root/.pi/agent` or `/root/.claude`), discarded on teardown, with the persistent pieces bound on top. Global pieces live under `$XDG_DATA_HOME/ramekin/agents/<agent>/`, per-repo pieces under `$XDG_DATA_HOME/ramekin/repos/<slug>/`, so the containerized agent keeps its own credentials, separate from the host's.
 
-**Pi: ephemeral by default, allowlist what persists.** Each session gets a fresh, empty writable dir at `/root/.pi/agent`, discarded on teardown, with the persistent pieces bound on top:
+| | pi | claude |
+|---|---|---|
+| Global | `auth.json`, `models-store.json` (the model catalog cache) | `.credentials.json`, `history.jsonl`, `plugins/` |
+| Per repo | `sessions/` | `projects/` (transcripts), and `~/.claude.json` (identity, onboarding, and user-scope MCP servers, at `repos/<slug>/claude.json`) |
 
-- `auth.json` — global, at `$XDG_DATA_HOME/ramekin/agents/pi/auth.json`, so the containerized agent keeps its own credentials (separate from the host's)
-- `models-store.json` — global, alongside `auth.json`; pi's model catalog cache, rebuilt from scratch every session otherwise
-- `sessions/` — per-repo, at `$XDG_DATA_HOME/ramekin/repos/<slug>/sessions/`
+A new repo's `~/.claude.json` starts as a copy of `agents/claude.json` if one exists, so identity and onboarding carry over from before it went per repo.
 
-On teardown, ramekin logs anything else the agent wrote to its session dir before discarding it, so a path that deserves persistence gets noticed rather than silently vanishing.
-
-**Claude: persist by default, denylist the junk.** `~/.claude` and `~/.claude.json` mount from `$XDG_DATA_HOME/ramekin/agents/`, shared across repos — auth, identity, onboarding state, and transcripts all survive. Fresh session-scoped dirs bind over the known ephemeral subdirs (`statsig/`, `todos/`, `shell-snapshots/`, `debug/`). Per-repo isolation of Claude's cwd-keyed `projects` map comes from the `/workspace/<slug>` mount, not from splitting the state file. If Claude grows an unclassified state file, it persists (worst case: rot) rather than vanishing (worst case: lost auth).
+On teardown, ramekin logs anything else the agent wrote to its config dir before discarding it, so a path that deserves persistence gets noticed rather than silently vanishing. Known caches and scratch (Claude's `statsig/`, `todos/`, `shell-snapshots/`, `debug/`) are discarded without being logged.
 
 ### Volume mounts
 
