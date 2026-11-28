@@ -245,9 +245,15 @@ can ask the client to:
   (ask/always/never).
 
 The Mac app's **Remote Control** setting ("Let Rex and other clients
-perform actions in this app") is probably the gate for `client.perform`,
-but the docs don't say so, or whether it can be set per host. OSC 52
-clipboard handling isn't documented.
+perform actions in this app") is documented as gating client actions from
+the CLI, scripts, and agents, such as `rex do pane.split` (customize/actions,
+automate/shell-scripting, automate/agent-skill). It is one global switch in
+Client Info, not per host. The docs don't say whether it also covers
+`rex open`, `rex forward`, or `client.perform` in general, and no prompt or
+allow list is documented for `rex open`. OSC 52 isn't mentioned. The only
+clipboard hook is a `terminal.clipboard_written` Lua event, with no word on
+gating. There's also no documented URL scheme or action arguments for
+opening a given host in the app from outside.
 
 Requirements before this ships, verified against a real Rex:
 
