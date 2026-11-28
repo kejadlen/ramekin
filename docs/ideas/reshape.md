@@ -10,9 +10,10 @@ from Rex's public docs and haven't been tested against a running Rex.
 Ramekin becomes **a sandbox plus a channel**. Nix supplies everything
 inside the sandbox. Agents plug in as adapters. A Rex server runs *inside*
 the sandbox, so agents get Rex's full power without reaching the host, and
-your Mac's Rex app connects to it as a remote. The broker shrinks to the
-things that actually have to cross to the host: the outbox, plans, and
-later host services.
+your Mac's Rex app connects to it as a remote. That waits on Rex adding
+per-host Remote Control permissions. Until then, Rex goes through the
+broker, which is the one path to the host, carrying the outbox, Rex, and
+later plans and host services.
 
 ## Where ramekin is today
 
