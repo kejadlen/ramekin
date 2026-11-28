@@ -268,13 +268,18 @@ Requirements before this ships, verified against a real Rex:
 
 Disabling Remote Control isn't acceptable, since you use it for your own
 scripts and agents. And it's global, so leaving it on means any connected
-server's CLI can drive the app. **Decision (2026-11-28): ask superlogical
-for a per-host Remote Control (or a per-host trust level covering client
-actions, opening URLs and files, port forwards, and clipboard writes).**
+server's CLI can drive the app. Remote Control is also part of the point: an agent that can split
+panes, switch your Mac to its session, or focus a tab is the utility.
+**Decision (2026-11-28): ask superlogical for per-host control over which
+client actions a host may perform.** A ramekin host would be allowed
+layout and navigation (`pane.split`, `client.tab.goto`, session switching)
+and refused the actions that reach the Mac beyond Rex (`client.url.open`,
+opening files, `client.host.forward_port`, `pane.insert_file`, settings
+and install actions, OSC 52 writes).
 The Rex frontend waits on that. If it doesn't come, the fallbacks are the
 terminal frontend with the broker's Rex service, or a filtering proxy in
-ramekin that drops client-action requests (fragile, since Rex's protocol
-is undocumented).
+ramekin that passes the allowed client actions and drops the rest
+(fragile, since Rex's protocol is undocumented).
 
 Agent status (OSC 7501) keeps working with no special support, because the
 agent's pane is a Rex pane now.
