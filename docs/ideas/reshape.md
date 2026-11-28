@@ -296,6 +296,42 @@ becomes the **only** path from agent to host:
   the in-container Rex can't, like notifying your phone or opening a URL
   after you approve it. Each needs its own threat-model entry.
 
+### The ramekin server
+
+Some broker requests need you in the loop: plans, calls a service answers
+with `NeedsApproval`, and outbox reports to read. With one broker per
+`ramekin run`, those would be scattered across terminals. A single
+long-running host process, `ramekin server`, collects them:
+
+- **One queue for every session.** Each session's broker hands anything
+  that needs you to the server over a host-only socket
+  (`$XDG_RUNTIME_DIR/ramekin/server.sock`, or the macOS equivalent). The
+  server holds them as pending items, each tagged with repo, session, and
+  agent.
+- **One place to review.** `ramekin inbox` lists pending items across
+  sessions. `ramekin inbox show|approve|reject <id>` acts on one. `show`
+  prints exactly what will run, as `broker.md` requires for plans.
+  `ramekin plans` and `ramekin outbox` become views over the same queue.
+- **Getting your attention.** The server notifies you when something
+  arrives: a macOS notification, an OSC 7501 `blocked` status on the
+  session's pane, and later a Rex float or your phone.
+- **The agent waits or polls.** A call that needs approval returns a
+  pending handle right away, so the agent isn't stuck on a long blocking
+  call. It checks back with `request_status`, or the broker pushes the
+  result as an MCP notification.
+- **Fails closed.** If the server isn't running, anything that needs
+  approval is refused with a message saying so. Calls the policy allows
+  outright still work without it.
+- **Decisions run on the host side.** Approval runs the call from the
+  server, never from the agent, and only the exact call that was hashed
+  when it was submitted.
+
+The per-session broker keeps its socket and policy checks, so the server
+adds no new path into the container. The server starts as a launchd agent
+or on demand from `ramekin run`. It's also where session tracking
+(`ramekin ls`) and, later, the Rex frontend's lifecycle would naturally
+live.
+
 ## Integrations
 
 Each agent's ramekin-specific setup is embedded in the `ramekin` binary,
@@ -356,7 +392,10 @@ Each step is useful on its own:
    main process, the supervisor, `ls`/`attach`/`stop`, and the `frontend`
    KDL node. The broker's Rex service is removed.
 6. **The Claude plugin and pi extension.**
-7. **Plans and host services,** if wanted.
+7. **The ramekin server and plans.** The server and `ramekin inbox`
+   first, with outbox reports as the first queue items, then
+   approval-needed calls and plans.
+8. **Host services,** if wanted.
 
 Steps 1, 2, and 4 don't depend on the Rex answers.
 
@@ -395,6 +434,6 @@ Steps 1, 2, and 4 don't depend on the Rex answers.
 5. **Adapter edges.** Agents that need a writable config dir, or that read
    config from the workspace in odd places. Find out when adding the
    third agent.
-6. **Supervisor vs. daemon.** Is a foreground supervisor per session
-   acceptable, or should ramekin run one background process for all
-   sessions?
+6. **How much moves into the server.** It starts as the approval queue.
+   Should it also own session lifecycle (`ls`, `stop`, teardown) and the
+   brokers themselves, so `ramekin run` becomes a thin client?
