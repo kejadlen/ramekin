@@ -360,6 +360,24 @@ Each step is useful on its own:
 
 Steps 1, 2, and 4 don't depend on the Rex answers.
 
+## Alternatives considered
+
+- **Pi's loop on the host, tools in the container.** Pi extensions can
+  reroute the built-in tools through custom `operations` (pi's `ssh.ts`
+  and Gondolin examples). Pi would run on the host, and every tool call
+  would `docker exec` into the container. The gain is small: provider
+  credentials stay off the container, and pi's config loads natively.
+  The cost is that the pi process, its extensions, and anything it loads
+  from the repo join the host's trust boundary, so any tool left unrouted
+  runs on the Mac. It only works for pi, too. Not worth it over keeping
+  everything in the container. If credential exposure becomes the worry,
+  a host-side credential proxy that injects provider keys into outbound
+  requests (the pattern Docker Sandboxes uses for pi) is a cheaper fix
+  that works for every agent.
+- **Codemode-style MCP in a constrained runtime.** It narrows some risks
+  but still leaks through whatever the tools reach, and the container
+  already constrains execution. Not pursued.
+
 ## Open questions
 
 1. **Remote Control's scope.** Does it gate `client.perform`, `rex open`,
