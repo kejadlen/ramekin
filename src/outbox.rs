@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 
 use miette::{IntoDiagnostic, Result, bail};
 
-use crate::config::Agent;
-
 /// Container path of the session's writable outbox dir — the only
 /// agent-writable path outside the workspace and the agent state mounts.
 pub const OUTBOX_TARGET: &str = "/root/.ramekin/outbox";
@@ -34,11 +32,11 @@ pub fn create_session(
     data_home: &Path,
     slug: &str,
     session_id: &str,
-    agent: Agent,
+    agent: &str,
 ) -> Result<PathBuf> {
     let (dir, meta) = session_paths(data_home, slug, session_id);
     fs_err::create_dir_all(&dir).into_diagnostic()?;
-    fs_err::write(&meta, agent.name()).into_diagnostic()?;
+    fs_err::write(&meta, agent).into_diagnostic()?;
     Ok(dir)
 }
 
@@ -62,9 +60,9 @@ pub struct Report {
     pub session: String,
     /// Path relative to the session outbox dir.
     pub rel: PathBuf,
-    /// The agent the session ran, from the sidecar. `None` if the sidecar
-    /// is missing or unparseable.
-    pub agent: Option<Agent>,
+    /// The name of the agent the session ran, from the sidecar. `None` if
+    /// the sidecar is missing or empty.
+    pub agent: Option<String>,
     /// Absolute host path of the report file.
     pub file: PathBuf,
 }
@@ -100,7 +98,8 @@ pub fn scan(data_home: &Path) -> Result<Vec<Report>> {
             };
             let agent = fs_err::read_to_string(outbox.join(format!("{session}.agent")))
                 .ok()
-                .and_then(|s| Agent::parse(s.trim()).ok());
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let mut files = Vec::new();
             collect_files(&session_dir, &session_dir, &mut files)?;
             for rel in files {
@@ -109,7 +108,7 @@ pub fn scan(data_home: &Path) -> Result<Vec<Report>> {
                     session: session.clone(),
                     file: session_dir.join(&rel),
                     rel,
-                    agent,
+                    agent: agent.clone(),
                 });
             }
         }
@@ -197,7 +196,7 @@ mod tests {
     #[test]
     fn create_then_finish_empty_session_leaves_nothing() {
         let data_home = tempfile::tempdir().unwrap();
-        let dir = create_session(data_home.path(), "repo-1", "abc", Agent::Pi).unwrap();
+        let dir = create_session(data_home.path(), "repo-1", "abc", "pi").unwrap();
         assert!(dir.is_dir());
 
         let pending = finish_session(data_home.path(), "repo-1", "abc").unwrap();
@@ -209,7 +208,7 @@ mod tests {
     #[test]
     fn finish_keeps_nonempty_session() {
         let data_home = tempfile::tempdir().unwrap();
-        let dir = create_session(data_home.path(), "repo-1", "abc", Agent::Pi).unwrap();
+        let dir = create_session(data_home.path(), "repo-1", "abc", "pi").unwrap();
         fs_err::write(dir.join("report.md"), "new").unwrap();
 
         let pending = finish_session(data_home.path(), "repo-1", "abc").unwrap();
@@ -227,7 +226,7 @@ mod tests {
         let r = &reports[0];
         assert_eq!(r.slug, "repo-1");
         assert_eq!(r.session, "abc");
-        assert_eq!(r.agent, Some(Agent::Pi));
+        assert_eq!(r.agent.as_deref(), Some("pi"));
         assert_eq!(r.entry(), "repo-1/abc/skill-gap.md");
     }
 
