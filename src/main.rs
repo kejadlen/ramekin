@@ -185,8 +185,8 @@ fn run_outbox(command: OutboxCmd) -> Result<()> {
     Ok(())
 }
 
-fn agent_label(report: &outbox::Report) -> &'static str {
-    report.agent.map_or("unknown agent", |a| a.name())
+fn agent_label(report: &outbox::Report) -> &str {
+    report.agent.as_deref().unwrap_or("unknown agent")
 }
 
 // ---------------------------------------------------------------------------
@@ -222,16 +222,19 @@ enum AgentState {
 }
 
 impl AgentState {
-    fn for_agent(agent: config::Agent, data_home: &Path, repo_slug: &str) -> Self {
-        match agent {
-            config::Agent::Pi => Self::Pi {
+    fn for_agent(agent: &config::Agent, data_home: &Path, repo_slug: &str) -> Result<Self> {
+        match agent.name.as_str() {
+            "pi" => Ok(Self::Pi {
                 state_dir: data_home.join("agents/pi"),
                 repo_sessions_dir: data_home.join(format!("repos/{repo_slug}/sessions")),
-            },
-            config::Agent::Claude => Self::Claude {
+            }),
+            "claude" => Ok(Self::Claude {
                 data_dir: data_home.join("agents/claude"),
                 state_file: data_home.join("agents/claude.json"),
-            },
+            }),
+            other => {
+                bail!("agent `{other}` has no state policy");
+            }
         }
     }
 
@@ -447,7 +450,7 @@ impl Ramekin {
         let config = config::ScopedConfig::load(&workspace, &workspace_target, cli_profile)
             .wrap_err("failed to load ramekin configuration")?;
 
-        let agent_state = AgentState::for_agent(config.agent(), &data_home, &repo_slug);
+        let agent_state = AgentState::for_agent(config.agent(), &data_home, &repo_slug)?;
 
         Ok(Self {
             workspace,
@@ -785,7 +788,7 @@ impl Ramekin {
         fs_err::write(session_dir.join("ramekin-prompt.md"), prompt).into_diagnostic()?;
 
         let outbox_dir =
-            outbox::create_session(&self.data_home, &self.repo_slug, &session_id, agent)
+            outbox::create_session(&self.data_home, &self.repo_slug, &session_id, &agent.name)
                 .wrap_err("failed to create session outbox")?;
 
         // Caches are created rather than skipped when absent: a cache that
@@ -827,7 +830,7 @@ impl Ramekin {
             dir: &session_dir,
             image: &image,
             working_dir: &self.workspace_target,
-            entrypoint: agent.name(),
+            entrypoint: &agent.command,
             command: &command,
             binds: &binds,
             masks: &masks,
@@ -1180,18 +1183,11 @@ fn collect_subtree(node: &MountNode, base: usize, prefix: &str, lines: &mut Vec<
 /// pinned args, then the per-run trailing args, so a `ramekin -- ...` flag
 /// still wins.
 fn agent_command(
-    agent: config::Agent,
+    agent: &config::Agent,
     profile_args: &[String],
     agent_args: &[String],
 ) -> Vec<String> {
-    // Pi's --append-system-prompt accepts a file path; Claude's takes a
-    // literal string, so it needs the -file variant to read the file rather
-    // than append the literal path.
-    let prompt_flag = match agent {
-        config::Agent::Pi => "--append-system-prompt",
-        config::Agent::Claude => "--append-system-prompt-file",
-    };
-    [prompt_flag.to_string(), PROMPT_TARGET.to_string()]
+    [agent.prompt_flag.clone(), PROMPT_TARGET.to_string()]
         .into_iter()
         .chain(profile_args.iter().cloned())
         .chain(agent_args.iter().cloned())
@@ -1216,7 +1212,7 @@ mod tests {
     fn agent_command_places_profile_args_before_cli_args() {
         let profile_args = vec!["--provider".to_string(), "amazon-bedrock".to_string()];
         let cli_args = vec!["--model".to_string(), "override".to_string()];
-        let command = agent_command(config::Agent::Pi, &profile_args, &cli_args);
+        let command = agent_command(&config::Agent::pi(), &profile_args, &cli_args);
         assert_eq!(
             command,
             [
@@ -1232,7 +1228,7 @@ mod tests {
 
     #[test]
     fn agent_command_gives_claude_the_prompt_file_flag() {
-        let command = agent_command(config::Agent::Claude, &[], &[]);
+        let command = agent_command(&config::Agent::claude(), &[], &[]);
         assert_eq!(command, ["--append-system-prompt-file", PROMPT_TARGET]);
     }
 

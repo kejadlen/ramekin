@@ -32,47 +32,37 @@ impl fmt::Display for Scope {
     }
 }
 
-/// The coding agent a session runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Agent {
-    Pi,
-    Claude,
-}
-
-impl Agent {
-    pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "pi" => Ok(Self::Pi),
-            "claude" => Ok(Self::Claude),
-            other => {
-                bail!("unknown agent `{other}` (expected `pi` or `claude`)");
-            }
-        }
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Pi => "pi",
-            Self::Claude => "claude",
-        }
-    }
-
+/// The coding agent a session runs, described as data: how to launch it
+/// and where its host config lives. The binary ships `pi` and `claude`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Agent {
+    pub name: String,
+    /// The binary the container runs.
+    pub command: String,
+    /// Flag that takes the path of the rendered ramekin prompt.
+    pub prompt_flag: String,
     /// Host directory where this agent keeps its config (and, mixed in with
     /// it, runtime state that must not enter the container).
-    pub fn host_config_dir(&self) -> &'static str {
-        match self {
-            Self::Pi => "~/.pi/agent",
-            Self::Claude => "~/.claude",
-        }
-    }
-
+    pub host_config_dir: String,
+    /// The agent's config dir inside the container.
+    pub container_config_dir: String,
     /// The config-shaped entries of the host agent dir. Only these mount
     /// into the container (read-only); the rest is host runtime state —
     /// credentials, transcripts, caches. Skip-if-missing makes
     /// over-inclusion cheap.
-    pub fn config_allowlist(&self) -> &'static [&'static str] {
-        match self {
-            Self::Pi => &[
+    pub config_allowlist: Vec<String>,
+}
+
+impl Agent {
+    pub fn pi() -> Self {
+        Self {
+            name: "pi".into(),
+            command: "pi".into(),
+            // Pi's --append-system-prompt accepts a file path.
+            prompt_flag: "--append-system-prompt".into(),
+            host_config_dir: "~/.pi/agent".into(),
+            container_config_dir: PI_AGENT_DIR.into(),
+            config_allowlist: strings(&[
                 "AGENTS.md",
                 "settings.json",
                 "models.json",
@@ -81,30 +71,52 @@ impl Agent {
                 "skills",
                 // Package clones named in settings.json; the host pi keeps them current.
                 "git",
-            ],
-            Self::Claude => &[
+            ]),
+        }
+    }
+
+    pub fn claude() -> Self {
+        Self {
+            name: "claude".into(),
+            command: "claude".into(),
+            // Claude's --append-system-prompt takes a literal string, so it
+            // needs the -file variant to read the file rather than append
+            // the literal path.
+            prompt_flag: "--append-system-prompt-file".into(),
+            host_config_dir: "~/.claude".into(),
+            container_config_dir: "/root/.claude".into(),
+            config_allowlist: strings(&[
                 "CLAUDE.md",
                 "settings.json",
                 "skills",
                 "agents",
                 "commands",
                 "hooks",
-            ],
+            ]),
         }
     }
 
-    /// The agent's config dir inside the container.
-    pub fn container_config_dir(&self) -> &'static str {
-        match self {
-            Self::Pi => PI_AGENT_DIR,
-            Self::Claude => "/root/.claude",
-        }
+    /// The agents compiled into the binary.
+    pub fn builtins() -> Vec<Self> {
+        vec![Self::pi(), Self::claude()]
     }
+
+    /// Look up a built-in agent by name.
+    pub fn builtin(name: &str) -> Result<Self> {
+        Self::builtins()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .ok_or_else(|| miette!("unknown agent `{name}` (expected `pi` or `claude`)"))
+    }
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| (*item).to_string()).collect()
 }
 
 impl fmt::Display for Agent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.name())
+        write!(f, "{}", self.name)
     }
 }
 
@@ -125,10 +137,10 @@ impl Profile {
     /// provider plumbing, so ramekin runs with zero config. Everything
     /// richer is defined in KDL.
     fn builtin() -> Vec<Self> {
-        [Agent::Pi, Agent::Claude]
+        Agent::builtins()
             .into_iter()
             .map(|agent| Self {
-                name: agent.name().to_string(),
+                name: agent.name.clone(),
                 agent,
                 env: Vec::new(),
                 mounts: Vec::new(),
@@ -274,8 +286,8 @@ pub struct ScopedConfig {
 }
 
 impl ScopedConfig {
-    pub fn agent(&self) -> Agent {
-        self.profile.agent
+    pub fn agent(&self) -> &Agent {
+        &self.profile.agent
     }
 }
 
@@ -422,7 +434,7 @@ impl ScopedConfig {
         let mut layers = vec![ConfigLayer {
             scope: Scope::Binary,
             path: None,
-            mounts: binary_mounts(profile.agent),
+            mounts: binary_mounts(&profile.agent),
             env: Vec::new(),
             caches: Vec::new(),
         }];
@@ -765,7 +777,7 @@ fn parse_config(content: &str) -> Result<RawConfig> {
             }
             // `profile "name" { ... }` defines; `profile "name"` selects.
             "profile" => match parse_profile(node)? {
-                ProfileNode::Definition(profile) => raw.profiles.push(profile),
+                ProfileNode::Definition(profile) => raw.profiles.push(*profile),
                 ProfileNode::Selection(name) => raw.selections.push(name),
             },
             other => {
@@ -777,7 +789,7 @@ fn parse_config(content: &str) -> Result<RawConfig> {
 }
 
 enum ProfileNode {
-    Definition(Profile),
+    Definition(Box<Profile>),
     Selection(String),
 }
 
@@ -803,7 +815,7 @@ fn parse_profile(node: &KdlNode) -> Result<ProfileNode> {
     let mut args = Vec::new();
     for child in children.nodes() {
         match child.name().value() {
-            "agent" => agent = Some(Agent::parse(&single_string_arg(child)?)?),
+            "agent" => agent = Some(Agent::builtin(&single_string_arg(child)?)?),
             "env" => env.extend(parse_env(child)?),
             "mounts" => mounts.extend(parse_mounts(child)?),
             "args" => args.extend(parse_args(child)?),
@@ -813,14 +825,14 @@ fn parse_profile(node: &KdlNode) -> Result<ProfileNode> {
         }
     }
 
-    Ok(ProfileNode::Definition(Profile {
+    Ok(ProfileNode::Definition(Box::new(Profile {
         agent: agent
             .ok_or_else(|| miette!("profile `{name}` is missing `agent` (`pi` or `claude`)"))?,
         name,
         env,
         mounts,
         args,
-    }))
+    })))
 }
 
 /// Parse an `args` node: bare string entries passed verbatim to the agent
@@ -1024,14 +1036,14 @@ pub const PI_AGENT_DIR: &str = "/root/.pi/agent";
 /// Sources are canonicalized because agent dirs and staples commonly symlink
 /// into dotfiles, and bind sources need real paths. Missing entries are
 /// skipped.
-fn binary_mounts(agent: Agent) -> Vec<ResolvedMount> {
+fn binary_mounts(agent: &Agent) -> Vec<ResolvedMount> {
     let staples = STAPLES
         .iter()
         .map(|source| ((*source).to_string(), resolve_container_target(source, "")));
-    let agent_config = agent.config_allowlist().iter().map(move |entry| {
+    let agent_config = agent.config_allowlist.iter().map(move |entry| {
         (
-            format!("{}/{entry}", agent.host_config_dir()),
-            format!("{}/{entry}", agent.container_config_dir()),
+            format!("{}/{entry}", agent.host_config_dir),
+            format!("{}/{entry}", agent.container_config_dir),
         )
     });
 
@@ -1124,7 +1136,7 @@ mod tests {
             },
             profile: Profile {
                 name: DEFAULT_PROFILE.into(),
-                agent: Agent::Pi,
+                agent: Agent::pi(),
                 env: Vec::new(),
                 mounts: Vec::new(),
                 args: Vec::new(),
@@ -1849,7 +1861,7 @@ mod tests {
             ScopedConfig::load_from(Some(config_home.path()), workspace.path(), WS, None).unwrap();
 
         assert_eq!(config.selected_by, Some(Scope::User));
-        assert_eq!(config.agent(), Agent::Claude);
+        assert_eq!(config.agent(), &Agent::claude());
     }
 
     #[test]
@@ -1909,7 +1921,7 @@ mod tests {
         assert_eq!(raw.profiles.len(), 1);
         let p = &raw.profiles[0];
         assert_eq!(p.name, "claude-bedrock");
-        assert_eq!(p.agent, Agent::Claude);
+        assert_eq!(p.agent, Agent::claude());
         assert_eq!(p.env.len(), 2);
         assert_eq!(p.env[1].name, "AWS_PROFILE");
         assert_eq!(p.env[1].value, None);
@@ -2030,7 +2042,7 @@ mod tests {
         let config = ScopedConfig::load_from(None, dir.path(), WS, None).unwrap();
         assert_eq!(config.profile.name, "pi");
         assert_eq!(config.selected_by, Some(Scope::Binary));
-        assert_eq!(config.agent(), Agent::Pi);
+        assert_eq!(config.agent(), &Agent::pi());
     }
 
     #[test]
@@ -2043,7 +2055,7 @@ mod tests {
         let config = ScopedConfig::load_from(None, dir.path(), WS, None).unwrap();
         assert_eq!(config.profile.name, "claude");
         assert_eq!(config.selected_by, Some(Scope::Project));
-        assert_eq!(config.agent(), Agent::Claude);
+        assert_eq!(config.agent(), &Agent::claude());
     }
 
     #[test]
@@ -2057,7 +2069,7 @@ mod tests {
         assert_eq!(config.profile.name, "pi");
         // `-p` isn't a layer; selected_by is None.
         assert_eq!(config.selected_by, None);
-        assert_eq!(config.agent(), Agent::Pi);
+        assert_eq!(config.agent(), &Agent::pi());
     }
 
     #[test]
@@ -2144,17 +2156,42 @@ mod tests {
         // definition wins wholesale: it now runs claude.
         assert_eq!(config.profile.name, "pi");
         assert_eq!(config.selected_by, Some(Scope::Binary));
-        assert_eq!(config.agent(), Agent::Claude);
+        assert_eq!(config.agent(), &Agent::claude());
         assert_eq!(config.profiles.get("pi").unwrap().scope, Scope::Project);
     }
 
     #[test]
     fn agent_allowlists() {
-        assert!(Agent::Pi.config_allowlist().contains(&"AGENTS.md"));
-        assert!(Agent::Pi.config_allowlist().contains(&"settings.json"));
-        assert!(Agent::Pi.config_allowlist().contains(&"extensions"));
-        assert!(Agent::Claude.config_allowlist().contains(&"CLAUDE.md"));
-        assert!(Agent::Claude.config_allowlist().contains(&"hooks"));
-        assert_eq!(Agent::Claude.container_config_dir(), "/root/.claude");
+        assert!(
+            Agent::pi()
+                .config_allowlist
+                .iter()
+                .any(|e| e == "AGENTS.md")
+        );
+        assert!(
+            Agent::pi()
+                .config_allowlist
+                .iter()
+                .any(|e| e == "settings.json")
+        );
+        assert!(
+            Agent::pi()
+                .config_allowlist
+                .iter()
+                .any(|e| e == "extensions")
+        );
+        assert!(
+            Agent::claude()
+                .config_allowlist
+                .iter()
+                .any(|e| e == "CLAUDE.md")
+        );
+        assert!(
+            Agent::claude()
+                .config_allowlist
+                .iter()
+                .any(|e| e == "hooks")
+        );
+        assert_eq!(Agent::claude().container_config_dir, "/root/.claude");
     }
 }
