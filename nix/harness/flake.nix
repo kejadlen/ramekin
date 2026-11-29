@@ -12,20 +12,20 @@
     # flake keeps this empty one.
     project.url = "github:kejadlen/ramekin?dir=nix/empty-project";
 
-    # ranger isn't in nixpkgs (nixpkgs' `ranger` is the file manager), so
-    # it comes from its releases. `nix flake update` moves it to the latest.
-    ranger-x86_64-linux = {
-      url = "https://github.com/kejadlen/ranger/releases/latest/download/ranger-x86_64-unknown-linux-gnu.tar.gz";
-      flake = false;
-    };
-    ranger-aarch64-linux = {
-      url = "https://github.com/kejadlen/ranger/releases/latest/download/ranger-aarch64-unknown-linux-gnu.tar.gz";
-      flake = false;
+    # ranger isn't in nixpkgs (nixpkgs' `ranger` is the file manager).
+    ranger = {
+      url = "github:kejadlen/ranger";
+      inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
   outputs =
-    { nixpkgs, project, ... }@inputs:
+    {
+      nixpkgs,
+      project,
+      ranger,
+      ...
+    }:
     let
       forLinux = nixpkgs.lib.genAttrs [
         "aarch64-linux"
@@ -39,16 +39,6 @@
           pkgs = import nixpkgs {
             inherit system;
             config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "claude-code";
-          };
-
-          # The release binary links against glibc; patch it to nix's.
-          ranger = pkgs.stdenv.mkDerivation {
-            pname = "ranger";
-            version = "latest";
-            src = inputs."ranger-${system}";
-            nativeBuildInputs = [ pkgs.autoPatchelfHook ];
-            buildInputs = [ pkgs.stdenv.cc.cc.lib ];
-            installPhase = "install -Dm755 ranger $out/bin/ranger";
           };
 
           # Every shell's tools, for each agent.
@@ -66,7 +56,7 @@
             jq
             just
             nodejs
-            ranger
+            ranger.packages.${system}.default
             ripgrep
             zizmor
           ];

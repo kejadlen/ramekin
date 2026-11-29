@@ -82,6 +82,22 @@ runtime "apple"
 
 The Apple runtime needs its system services running (`container system start`). Each session is a single foreground `container run`, with no compose. Mounts, env, masks, and custom Dockerfiles behave the same under both runtimes. Under Apple, a host path containing a colon can't be mounted, and ramekin reports an error instead of starting.
 
+### Toolchain
+
+By default the session's tools come from the base image's Dockerfile, plus a repo's `.ramekin/Dockerfile`. `toolchain "nix"` (experimental, Docker runtime only) takes them from flakes instead:
+
+```kdl
+// ~/.config/ramekin/config.kdl
+toolchain "nix"
+```
+
+It needs a harness flake at `~/.config/ramekin/flake.nix`; start from [`nix/harness/flake.nix`](nix/harness/flake.nix), which builds one shell per agent over the repo's own `devShells.default`. Each launch then runs in two phases against a shared `ramekin-nix` store volume:
+
+1. **Build.** A short-lived container with the store writable and the workspace and harness read-only (no agent, no env, no agent state) builds the harness shell named after the session's agent (or `default`) into a per-repo profile. A repo with a `flake.nix` is swapped in for the harness's empty placeholder.
+2. **Run.** The agent's container mounts the store read-only and runs the agent inside that profile.
+
+Under `toolchain "nix"`, `.ramekin/Dockerfile` is ignored, and the agent can't install tools itself: missing project tools go in the repo's `flake.nix`, picked up on the next launch. See [docs/ideas/nix-redesign.md](docs/ideas/nix-redesign.md) for the design and its threat model.
+
 ### Agent config
 
 Agent config comes from the host's own dirs — the agents are also used locally, so their config already exists where they look for it. The config-shaped entries mount read-only at their normal paths inside the container:

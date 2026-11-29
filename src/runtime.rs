@@ -1,5 +1,6 @@
 //! Container runtimes: how an image gets built and a session gets run.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
@@ -38,6 +39,43 @@ impl std::str::FromStr for Runtime {
     }
 }
 
+/// Where a session's tools come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Toolchain {
+    /// The base image's Dockerfile, plus an optional `.ramekin/Dockerfile`.
+    Dockerfile,
+    /// A bootstrap image with a static nix, the host's harness flake, and
+    /// the repo's own flake, built into a shared store volume.
+    Nix,
+}
+
+impl fmt::Display for Toolchain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}",
+            match self {
+                Self::Dockerfile => "dockerfile",
+                Self::Nix => "nix",
+            }
+        )
+    }
+}
+
+impl std::str::FromStr for Toolchain {
+    type Err = miette::Report;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "dockerfile" => Ok(Self::Dockerfile),
+            "nix" => Ok(Self::Nix),
+            other => {
+                bail!("unknown toolchain `{other}` (expected `dockerfile` or `nix`)");
+            }
+        }
+    }
+}
+
 /// An image to build.
 pub struct Build<'a> {
     pub tag: &'a str,
@@ -60,6 +98,25 @@ pub struct Mask {
     pub writable: bool,
 }
 
+/// A named runtime volume mounted into a container, such as the nix store.
+pub struct Volume {
+    pub name: &'static str,
+    pub target: &'static str,
+    pub read_only: bool,
+}
+
+/// A short-lived, non-interactive container, such as the nix build phase.
+/// Its output streams to the terminal.
+pub struct Oneshot<'a> {
+    pub name: &'a str,
+    pub image: &'a str,
+    pub entrypoint: &'a str,
+    pub command: &'a [String],
+    pub binds: &'a [config::ResolvedMount],
+    pub volumes: &'a [Volume],
+    pub env: &'a [config::EnvVar],
+}
+
 /// One agent session, ready to run.
 pub struct Session<'a> {
     /// Unique per session, so concurrent runs don't collide.
@@ -75,6 +132,7 @@ pub struct Session<'a> {
     /// Ordered lexicographically by target so parents precede children.
     pub binds: &'a [config::ResolvedMount],
     pub masks: &'a [Mask],
+    pub volumes: &'a [Volume],
     pub env: &'a [config::ScopedValue<&'a config::EnvVar>],
 }
 
@@ -120,6 +178,23 @@ impl Runtime {
         }
     }
 
+    /// Run a one-shot container to completion.
+    pub fn run_oneshot(&self, oneshot: &Oneshot) -> Result<()> {
+        let Self::Docker = self else {
+            bail!("the {self} runtime can't run nix build containers yet");
+        };
+        let status = Command::new("docker")
+            .args(docker_oneshot_args(oneshot)?)
+            .stdin(Stdio::null())
+            .status()
+            .into_diagnostic()
+            .wrap_err("failed to run `docker run`")?;
+        if !status.success() {
+            bail!("{} failed ({status})", oneshot.name);
+        }
+        Ok(())
+    }
+
     fn program(&self) -> &'static str {
         match self {
             Self::Docker => "docker",
@@ -142,6 +217,9 @@ fn apple_run(session: &Session) -> Result<ExitStatus> {
 }
 
 fn apple_run_args(session: &Session) -> Result<Vec<String>> {
+    if !session.volumes.is_empty() {
+        bail!("the apple runtime can't mount the nix store volume yet");
+    }
     let mut args: Vec<String> = ["run", "-it", "--rm", "--name", session.name]
         .into_iter()
         .chain(["--workdir", session.working_dir])
@@ -194,6 +272,48 @@ fn apple_run_args(session: &Session) -> Result<Vec<String>> {
     Ok(args)
 }
 
+fn docker_oneshot_args(oneshot: &Oneshot) -> Result<Vec<String>> {
+    let mut args: Vec<String> = ["run", "--rm", "--name", oneshot.name]
+        .into_iter()
+        .chain(["--entrypoint", oneshot.entrypoint])
+        .map(str::to_string)
+        .collect();
+    // `--mount` is CSV, so a quoted field carries any path, commas and
+    // colons included.
+    let field = |key: &str, value: &str| format!("\"{key}={}\"", value.replace('"', "\"\""));
+    for bind in oneshot.binds {
+        let mut spec = format!(
+            "type=bind,{},{}",
+            field("source", host_path(&bind.source)?),
+            field("target", &bind.target)
+        );
+        if !bind.writable {
+            spec.push_str(",readonly");
+        }
+        args.extend(["--mount".into(), spec]);
+    }
+    for volume in oneshot.volumes {
+        let mut spec = format!(
+            "type=volume,source={},target={}",
+            volume.name, volume.target
+        );
+        if volume.read_only {
+            spec.push_str(",readonly");
+        }
+        args.extend(["--mount".into(), spec]);
+    }
+    for var in oneshot.env {
+        args.push("-e".into());
+        args.push(match &var.value {
+            Some(value) => format!("{}={value}", var.name),
+            None => var.name.clone(),
+        });
+    }
+    args.push(oneshot.image.to_string());
+    args.extend(oneshot.command.iter().cloned());
+    Ok(args)
+}
+
 fn docker_run(session: &Session) -> Result<ExitStatus> {
     let empty_dir = session.dir.join("empty");
     fs_err::create_dir_all(&empty_dir).into_diagnostic()?;
@@ -240,6 +360,15 @@ fn docker_run(session: &Session) -> Result<ExitStatus> {
 #[derive(Serialize)]
 struct ComposeConfig {
     services: Services,
+    /// Named volumes the session mounts. They're external: the nix build
+    /// phase creates them, and they outlive every compose project.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    volumes: BTreeMap<&'static str, ExternalVolume>,
+}
+
+#[derive(Serialize)]
+struct ExternalVolume {
+    external: bool,
 }
 
 #[derive(Serialize)]
@@ -296,9 +425,17 @@ fn generate_compose(session: &Session, empty_dir: &Path) -> Result<String> {
             read_only: !m.writable,
         })
     });
+    let named = session.volumes.iter().map(|v| {
+        Ok(VolumeBind {
+            kind: "volume",
+            source: v.name.to_string(),
+            target: v.target.to_string(),
+            read_only: v.read_only,
+        })
+    });
     // Docker processes mounts in order, so a parent declared after its child
     // would shadow it; sorting by target puts parents first.
-    let mut volumes: Vec<VolumeBind> = binds.chain(masks).collect::<Result<_>>()?;
+    let mut volumes: Vec<VolumeBind> = binds.chain(masks).chain(named).collect::<Result<_>>()?;
     volumes.sort_by(|a, b| a.target.cmp(&b.target));
 
     // A bare name (no value) is compose's passthrough form: the variable is
@@ -326,6 +463,11 @@ fn generate_compose(session: &Session, empty_dir: &Path) -> Result<String> {
                 command: session.command.to_vec(),
             },
         },
+        volumes: session
+            .volumes
+            .iter()
+            .map(|v| (v.name, ExternalVolume { external: true }))
+            .collect(),
     };
 
     serde_yaml::to_string(&config)
@@ -361,6 +503,7 @@ mod tests {
             command: &[],
             binds,
             masks,
+            volumes: &[],
             env,
         }
     }
@@ -480,6 +623,110 @@ mod tests {
         let parent = yaml.find("target: /workspace/slug\n").expect("{yaml}");
         let child = yaml.find("target: /workspace/slug/.envrc").expect("{yaml}");
         assert!(parent < child, "{yaml}");
+    }
+
+    #[test]
+    fn generate_compose_mounts_named_volumes_as_external() {
+        let volumes = [Volume {
+            name: "ramekin-nix",
+            target: "/nix",
+            read_only: true,
+        }];
+        let session = Session {
+            volumes: &volumes,
+            ..session(&[], &[], &[])
+        };
+        let yaml = compose(&session);
+        assert!(
+            yaml.contains(
+                "type: volume\n      source: ramekin-nix\n      target: /nix\n      read_only: true"
+            ),
+            "{yaml}"
+        );
+        assert!(
+            yaml.contains("volumes:\n  ramekin-nix:\n    external: true"),
+            "{yaml}"
+        );
+    }
+
+    #[test]
+    fn compose_without_named_volumes_has_no_top_level_volumes() {
+        let yaml = compose(&session(&[], &[], &[]));
+        assert!(!yaml.contains("external"), "{yaml}");
+    }
+
+    #[test]
+    fn apple_rejects_named_volumes() {
+        let volumes = [Volume {
+            name: "ramekin-nix",
+            target: "/nix",
+            read_only: true,
+        }];
+        let session = Session {
+            volumes: &volumes,
+            ..session(&[], &[], &[])
+        };
+        assert!(apple_run_args(&session).is_err());
+    }
+
+    #[test]
+    fn docker_oneshot_quotes_bind_paths_and_mounts_volumes() {
+        let binds = [config::ResolvedMount {
+            source: PathBuf::from("/host/a,b \"c\""),
+            target: "/workspace/x-1".into(),
+            writable: false,
+        }];
+        let volumes = [Volume {
+            name: "ramekin-nix",
+            target: "/nix",
+            read_only: false,
+        }];
+        let env = [config::EnvVar {
+            name: "RAMEKIN_AGENT".into(),
+            value: Some("pi".into()),
+        }];
+        let command = ["-c".to_string(), "true".to_string()];
+        let args = docker_oneshot_args(&Oneshot {
+            name: "ramekin-test-build",
+            image: "ramekin-nix",
+            entrypoint: "sh",
+            command: &command,
+            binds: &binds,
+            volumes: &volumes,
+            env: &env,
+        })
+        .unwrap();
+        assert_eq!(
+            args,
+            [
+                "run",
+                "--rm",
+                "--name",
+                "ramekin-test-build",
+                "--entrypoint",
+                "sh",
+                "--mount",
+                r#"type=bind,"source=/host/a,b ""c""","target=/workspace/x-1",readonly"#,
+                "--mount",
+                "type=volume,source=ramekin-nix,target=/nix",
+                "-e",
+                "RAMEKIN_AGENT=pi",
+                "ramekin-nix",
+                "-c",
+                "true",
+            ]
+        );
+    }
+
+    #[test]
+    fn toolchain_names_round_trip() {
+        for toolchain in [Toolchain::Dockerfile, Toolchain::Nix] {
+            assert_eq!(
+                toolchain.to_string().parse::<Toolchain>().unwrap(),
+                toolchain
+            );
+        }
+        assert!("apt".parse::<Toolchain>().is_err());
     }
 
     #[test]

@@ -15,6 +15,22 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 const DOCKERFILE: &str = include_str!("../assets/Dockerfile");
 const RAMEKIN_PROMPT: &str = include_str!("../assets/ramekin-prompt.md");
+const NIX_DOCKERFILE: &str = include_str!("../assets/Dockerfile.nix");
+const NIX_BUILD_SCRIPT: &str = include_str!("../assets/nix-build.sh");
+
+/// Tag of the nix bootstrap image: a static nix and CA certs.
+const NIX_IMAGE: &str = "ramekin-nix";
+
+/// The store volume, shared by every session and repo, mounted at `/nix`:
+/// writable in the build phase, read-only in the agent's container.
+const NIX_VOLUME: &str = "ramekin-nix";
+
+/// Where the build phase keeps each repo's built profile, inside the store
+/// volume.
+const NIX_PROFILES: &str = "/nix/var/ramekin";
+
+/// Where the host's harness flake dir mounts in the build phase.
+const HARNESS_TARGET: &str = "/root/.config/ramekin";
 
 const VERSION: &str = env!("RAMEKIN_VERSION");
 
@@ -637,6 +653,13 @@ impl Ramekin {
         );
 
         println!();
+        println!("Toolchain");
+        println!(
+            "  {} (selected by {})",
+            self.config.toolchain.value, self.config.toolchain.scope
+        );
+
+        println!();
         println!("Ramekin directories");
         for (label, path) in self.agent_state.state_labels() {
             println!("  {label:<8} {}", path.display());
@@ -750,19 +773,10 @@ impl Ramekin {
         Ok(())
     }
 
-    fn run(&self, rebuild: bool, agent_args: &[String]) -> Result<()> {
-        let agent = self.config.agent();
-        info!(
-            profile = %self.config.profile.name,
-            agent = %agent,
-            workspace = %self.workspace.display(),
-            target = %self.workspace_target,
-            "starting agent"
-        );
-
-        fs_err::create_dir_all(&self.cache_dir).into_diagnostic()?;
-        self.agent_state.prepare(&self.xdg)?;
-
+    /// Build the base image, and the project image over it when the repo
+    /// has a `.ramekin/Dockerfile`, returning the tag to run.
+    fn build_dockerfile_image(&self, rebuild: bool) -> Result<String> {
+        let runtime = self.config.runtime.value;
         // Write the embedded Dockerfile to the cache directory
         let base_dockerfile = self.cache_dir.join("Dockerfile");
         fs_err::write(&base_dockerfile, DOCKERFILE).into_diagnostic()?;
@@ -774,7 +788,6 @@ impl Ramekin {
             info!("authenticated GitHub API for image build");
         }
 
-        let runtime = self.config.runtime.value;
         if rebuild {
             info!("rebuilding base image (no cache)");
         } else {
@@ -808,10 +821,122 @@ impl Ramekin {
             None => BASE_IMAGE.to_string(),
         };
 
+        Ok(image)
+    }
+
+    /// The nix build phase: build the bootstrap image, then realize the
+    /// harness shell for this session's agent into this repo's profile, in
+    /// a container that holds the store writable and nothing else of the
+    /// session's. Returns the profile's container path.
+    fn build_nix_env(&self, rebuild: bool, session_id: &str) -> Result<String> {
+        let runtime = self.config.runtime.value;
+        if runtime != runtime::Runtime::Docker {
+            bail!(
+                "toolchain \"nix\" runs only under the docker runtime for now \
+                 (selected: {runtime})"
+            );
+        }
+        let harness = self
+            .xdg
+            .get_config_home()
+            .ok_or_else(|| miette!("could not determine XDG config home"))?;
+        if !harness.join("flake.nix").is_file() {
+            bail!(
+                "toolchain \"nix\" needs a harness flake at {}; start from \
+                 nix/harness/flake.nix in the ramekin repo",
+                harness.join("flake.nix").display()
+            );
+        }
+        if self.custom_dockerfile.is_some() {
+            warn!("ignoring .ramekin/Dockerfile: toolchain \"nix\" takes tools from flakes");
+        }
+
+        let dockerfile = self.cache_dir.join("Dockerfile.nix");
+        fs_err::write(&dockerfile, NIX_DOCKERFILE).into_diagnostic()?;
+        info!("building nix bootstrap image");
+        runtime.build(&runtime::Build {
+            tag: NIX_IMAGE,
+            dockerfile: &dockerfile,
+            context: &self.cache_dir,
+            no_cache: rebuild,
+            pull: rebuild,
+            github_token: None,
+        })?;
+
+        let profile = format!("{NIX_PROFILES}/{}", self.repo_slug);
+        let command = nix_build_command(
+            &profile,
+            self.workspace
+                .join("flake.nix")
+                .is_file()
+                .then_some(self.workspace_target.as_str()),
+        );
+        info!(%profile, "building the nix environment");
+        runtime.run_oneshot(&runtime::Oneshot {
+            name: &format!("ramekin-{session_id}-build"),
+            image: NIX_IMAGE,
+            entrypoint: "sh",
+            command: &command,
+            binds: &[
+                config::ResolvedMount {
+                    source: self.workspace.clone(),
+                    target: self.workspace_target.clone(),
+                    writable: false,
+                },
+                config::ResolvedMount {
+                    source: harness.canonicalize().into_diagnostic()?,
+                    target: HARNESS_TARGET.to_string(),
+                    writable: false,
+                },
+            ],
+            volumes: &[runtime::Volume {
+                name: NIX_VOLUME,
+                target: "/nix",
+                read_only: false,
+            }],
+            env: &[
+                config::EnvVar {
+                    name: "RAMEKIN_AGENT".to_string(),
+                    value: Some(self.config.agent().name.clone()),
+                },
+                // nix's fetcher cache (tarball and git checkouts) lives with
+                // the store, so a relaunch doesn't download inputs again.
+                config::EnvVar {
+                    name: "XDG_CACHE_HOME".to_string(),
+                    value: Some(format!("{NIX_PROFILES}/cache")),
+                },
+            ],
+        })?;
+        Ok(profile)
+    }
+
+    fn run(&self, rebuild: bool, agent_args: &[String]) -> Result<()> {
+        let agent = self.config.agent();
+        info!(
+            profile = %self.config.profile.name,
+            agent = %agent,
+            workspace = %self.workspace.display(),
+            target = %self.workspace_target,
+            "starting agent"
+        );
+
+        fs_err::create_dir_all(&self.cache_dir).into_diagnostic()?;
+        self.agent_state.prepare(&self.xdg)?;
+
+        let runtime = self.config.runtime.value;
+        let session_id = session_id();
+        let nix = match self.config.toolchain.value {
+            runtime::Toolchain::Dockerfile => None,
+            runtime::Toolchain::Nix => Some(self.build_nix_env(rebuild, &session_id)?),
+        };
+        let image = match &nix {
+            Some(_) => NIX_IMAGE.to_string(),
+            None => self.build_dockerfile_image(rebuild)?,
+        };
+
         // Session-scoped: runtime files, rendered prompt, and fresh agent
         // dirs, all under a random session id so concurrent runs don't
         // interfere.
-        let session_id = session_id();
         let session_dir = self
             .xdg
             .create_cache_directory(format!("sessions/{session_id}"))
@@ -868,17 +993,41 @@ impl Ramekin {
                 writable: m.writable,
             })
             .collect();
-        let command = agent_command(agent, &self.config.profile.args, agent_args);
+        let mut command = agent_command(agent, &self.config.profile.args, agent_args);
+        let mut entrypoint = agent.command.as_str();
+        let mut env = self.config.merged_env();
+        let mut volumes = Vec::new();
+        let nix_env;
+        if let Some(profile) = &nix {
+            // Enter the built profile, then run the agent inside it.
+            command = ["develop", profile, "-c", &agent.command]
+                .into_iter()
+                .map(str::to_string)
+                .chain(command)
+                .collect();
+            entrypoint = "nix";
+            volumes.push(runtime::Volume {
+                name: NIX_VOLUME,
+                target: "/nix",
+                read_only: true,
+            });
+            nix_env = nix_session_env(profile);
+            env.extend(nix_env.iter().map(|var| config::ScopedValue {
+                scope: config::Scope::Binary,
+                value: var,
+            }));
+        }
         let status = runtime.run(&runtime::Session {
             name: &format!("ramekin-{session_id}"),
             dir: &session_dir,
             image: &image,
             working_dir: &self.workspace_target,
-            entrypoint: &agent.command,
+            entrypoint,
             command: &command,
             binds: &binds,
             masks: &masks,
-            env: &self.config.merged_env(),
+            volumes: &volumes,
+            env: &env,
         })?;
 
         // Anything the agent wrote to its session-scoped dir is about to be
@@ -1222,6 +1371,40 @@ fn collect_subtree(node: &MountNode, base: usize, prefix: &str, lines: &mut Vec<
     }
 }
 
+/// The build phase's `sh` arguments: the embedded script, the harness and
+/// profile paths, and, when the repo has a flake, the override that swaps it
+/// in for the harness's empty placeholder. The override is the bare path,
+/// not `path:`, so nix copies only git-tracked files.
+fn nix_build_command(profile: &str, project: Option<&str>) -> Vec<String> {
+    let mut command: Vec<String> = ["-c", NIX_BUILD_SCRIPT, "sh", HARNESS_TARGET, profile]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if let Some(project) = project {
+        command.extend(["--override-input", "project", project].map(str::to_string));
+    }
+    command
+}
+
+/// Env for an agent container entering a built profile: the bash the build
+/// phase linked, ahead of the image's PATH, and nix opening the store
+/// read-only. `nix develop` looks up `nixpkgs` in the flake registry for an
+/// interactive bash; with no registry it falls back to that PATH.
+fn nix_session_env(profile: &str) -> Vec<config::EnvVar> {
+    vec![
+        config::EnvVar {
+            name: "PATH".to_string(),
+            value: Some(format!(
+                "{profile}-bash/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            )),
+        },
+        config::EnvVar {
+            name: "NIX_CONFIG".to_string(),
+            value: Some("store = local?read-only=true\nflake-registry =".to_string()),
+        },
+    ]
+}
+
 /// Arguments for the agent binary: the ramekin prompt, then the profile's
 /// pinned args, then the per-run trailing args, so a `ramekin -- ...` flag
 /// still wins.
@@ -1266,6 +1449,43 @@ mod tests {
                 "--model",
                 "override"
             ]
+        );
+    }
+
+    #[test]
+    fn nix_build_command_overrides_the_project_only_for_a_flake() {
+        let without = nix_build_command("/nix/var/ramekin/x-1", None);
+        assert_eq!(without[0], "-c");
+        assert_eq!(without[1], NIX_BUILD_SCRIPT);
+        assert_eq!(
+            &without[2..],
+            ["sh", HARNESS_TARGET, "/nix/var/ramekin/x-1"]
+        );
+
+        let with = nix_build_command("/nix/var/ramekin/x-1", Some("/workspace/x-1"));
+        assert_eq!(
+            &with[5..],
+            ["--override-input", "project", "/workspace/x-1"]
+        );
+    }
+
+    #[test]
+    fn nix_session_env_puts_the_linked_bash_first_and_opens_the_store_read_only() {
+        let env = nix_session_env("/nix/var/ramekin/x-1");
+        let path = env.iter().find(|v| v.name == "PATH").unwrap();
+        assert!(
+            path.value
+                .as_deref()
+                .unwrap()
+                .starts_with("/nix/var/ramekin/x-1-bash/bin:")
+        );
+        let nix_config = env.iter().find(|v| v.name == "NIX_CONFIG").unwrap();
+        assert!(
+            nix_config
+                .value
+                .as_deref()
+                .unwrap()
+                .contains("store = local?read-only=true")
         );
     }
 
