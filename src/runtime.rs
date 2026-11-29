@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
-use miette::{Context, IntoDiagnostic, Result, bail};
+use miette::{Context, IntoDiagnostic, Result, bail, miette};
 use serde::Serialize;
 use tracing::error;
 
@@ -148,7 +148,7 @@ fn apple_run_args(session: &Session) -> Result<Vec<String>> {
     // `--mount type=bind` rejects single files, which ramekin mounts plenty
     // of; `-v` takes both, at the cost of the colon-delimited short form.
     for bind in session.binds {
-        let source = bind.source.display().to_string();
+        let source = host_path(&bind.source)?;
         if source.contains(':') || bind.target.contains(':') {
             bail!(
                 "can't mount {source} at {}: the apple runtime's -v syntax can't \
@@ -194,7 +194,7 @@ fn docker_run(session: &Session) -> Result<ExitStatus> {
     let empty_dir = session.dir.join("empty");
     fs_err::create_dir_all(&empty_dir).into_diagnostic()?;
     let compose_file = session.dir.join("compose.yml");
-    fs_err::write(&compose_file, generate_compose(session, &empty_dir)).into_diagnostic()?;
+    fs_err::write(&compose_file, generate_compose(session, &empty_dir)?).into_diagnostic()?;
 
     let compose = |args: &[&str]| {
         let mut cmd = Command::new("docker");
@@ -271,26 +271,30 @@ struct VolumeBind {
 /// A mask binds `/dev/null` over a file, but over a directory Docker refuses
 /// that mount and the run dies at startup, so a directory mask binds
 /// `empty_dir` instead: listing the target succeeds and comes back empty.
-fn generate_compose(session: &Session, empty_dir: &Path) -> String {
-    let binds = session.binds.iter().map(|m| VolumeBind {
-        kind: "bind",
-        source: m.source.display().to_string(),
-        target: m.target.clone(),
-        read_only: !m.writable,
+fn generate_compose(session: &Session, empty_dir: &Path) -> Result<String> {
+    let binds = session.binds.iter().map(|m| {
+        Ok(VolumeBind {
+            kind: "bind",
+            source: host_path(&m.source)?.to_string(),
+            target: m.target.clone(),
+            read_only: !m.writable,
+        })
     });
-    let masks = session.masks.iter().map(|m| VolumeBind {
-        kind: "bind",
-        source: if m.over_dir {
-            empty_dir.display().to_string()
-        } else {
-            config::MASK_SOURCE.to_string()
-        },
-        target: m.target.clone(),
-        read_only: !m.writable,
+    let masks = session.masks.iter().map(|m| {
+        Ok(VolumeBind {
+            kind: "bind",
+            source: if m.over_dir {
+                host_path(empty_dir)?.to_string()
+            } else {
+                config::MASK_SOURCE.to_string()
+            },
+            target: m.target.clone(),
+            read_only: !m.writable,
+        })
     });
     // Docker processes mounts in order, so a parent declared after its child
     // would shadow it; sorting by target puts parents first.
-    let mut volumes: Vec<VolumeBind> = binds.chain(masks).collect();
+    let mut volumes: Vec<VolumeBind> = binds.chain(masks).collect::<Result<_>>()?;
     volumes.sort_by(|a, b| a.target.cmp(&b.target));
 
     // A bare name (no value) is compose's passthrough form: the variable is
@@ -320,7 +324,17 @@ fn generate_compose(session: &Session, empty_dir: &Path) -> String {
         },
     };
 
-    serde_yaml::to_string(&config).expect("failed to serialize compose config")
+    serde_yaml::to_string(&config)
+        .into_diagnostic()
+        .wrap_err("failed to serialize compose config")
+}
+
+/// A host path as the text a runtime CLI or compose file takes. A
+/// non-UTF-8 path is an error rather than a lossy rendering, which would
+/// silently bind some other path.
+fn host_path(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| miette!("can't mount {}: the path isn't valid UTF-8", path.display()))
 }
 
 #[cfg(test)]
@@ -348,7 +362,30 @@ mod tests {
     }
 
     fn compose(session: &Session) -> String {
-        generate_compose(session, Path::new("/session/empty"))
+        generate_compose(session, Path::new("/session/empty")).unwrap()
+    }
+
+    fn non_utf8_bind() -> [config::ResolvedMount; 1] {
+        use std::os::unix::ffi::OsStrExt;
+        [config::ResolvedMount {
+            source: PathBuf::from(std::ffi::OsStr::from_bytes(b"/host/caf\xe9")),
+            target: "/a".into(),
+            writable: false,
+        }]
+    }
+
+    #[test]
+    fn generate_compose_rejects_a_non_utf8_source() {
+        let binds = non_utf8_bind();
+        let err = generate_compose(&session(&binds, &[], &[]), Path::new("/e")).unwrap_err();
+        assert!(err.to_string().contains("isn't valid UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn apple_run_rejects_a_non_utf8_source() {
+        let binds = non_utf8_bind();
+        let err = apple_run_args(&session(&binds, &[], &[])).unwrap_err();
+        assert!(err.to_string().contains("isn't valid UTF-8"), "{err}");
     }
 
     #[test]
