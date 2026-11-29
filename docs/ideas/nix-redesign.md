@@ -345,7 +345,7 @@ that masks don't cover tracked files once a flake is evaluated.
    (`toolchain "nix"`), alongside the Dockerfile path. *(Done for Docker.
    Apple and N1's build users are still open.)*
 3. Dev profile caching, `--rebuild` semantics, `ramekin config` reporting,
-   `ramekin gc`, prompt update. *(Done except `ramekin gc`.)*
+   `ramekin gc`, prompt update. *(Done.)*
 4. Flip the default; warn when a `.ramekin/Dockerfile` is present.
 5. Delete the Dockerfile path. Ramekin's own `.ramekin/Dockerfile` (rustup)
    is replaced by a `devShells.default` in this repo's flake.
@@ -387,6 +387,10 @@ built profile with `/nix` mounted read-only.
   repo inside the container, so nix copies all of `~/.config/ramekin/`,
   KDL files included, into the shared store. Literal env values in KDL
   become readable from every session; passthrough env doesn't.
+- **`ramekin gc`** drops each profile's older generations (each is a GC
+  root until then), keeps the current one and its bash, and runs
+  `nix store gc`. It refuses while any container, running or stopped,
+  mounts the volume.
 - **Not yet:** the Apple runtime (`ramekin` refuses), N1's build users
   (builds run unsandboxed as root in the build container), and checking
   libgit2's ownership checks when the host user isn't root.

@@ -17,6 +17,7 @@ const DOCKERFILE: &str = include_str!("../assets/Dockerfile");
 const RAMEKIN_PROMPT: &str = include_str!("../assets/ramekin-prompt.md");
 const NIX_DOCKERFILE: &str = include_str!("../assets/Dockerfile.nix");
 const NIX_BUILD_SCRIPT: &str = include_str!("../assets/nix-build.sh");
+const NIX_GC_SCRIPT: &str = include_str!("../assets/nix-gc.sh");
 
 /// Tag of the nix bootstrap image: a static nix and CA certs.
 const NIX_IMAGE: &str = "ramekin-nix";
@@ -81,6 +82,9 @@ enum Cmd {
     },
     /// Show resolved paths and mount configuration
     Config,
+    /// Collect garbage in the nix store volume, keeping each repo's current
+    /// dev profile (`toolchain "nix"`)
+    Gc,
     /// Review config problems reported by agents
     Outbox {
         #[command(subcommand)]
@@ -143,6 +147,7 @@ fn main() -> Result<()> {
     match command {
         Cmd::Run { rebuild } => ramekin.run(rebuild, &cli.agent_args),
         Cmd::Config => ramekin.config(),
+        Cmd::Gc => ramekin.gc(),
         Cmd::Completions { .. } | Cmd::Outbox { .. } => unreachable!(),
     }
 }
@@ -864,17 +869,7 @@ impl Ramekin {
             warn!("ignoring .ramekin/Dockerfile: toolchain \"nix\" takes tools from flakes");
         }
 
-        let dockerfile = self.cache_dir.join("Dockerfile.nix");
-        fs_err::write(&dockerfile, NIX_DOCKERFILE).into_diagnostic()?;
-        info!("building nix bootstrap image");
-        runtime.build(&runtime::Build {
-            tag: NIX_IMAGE,
-            dockerfile: &dockerfile,
-            context: &self.cache_dir,
-            no_cache: rebuild,
-            pull: rebuild,
-            github_token: None,
-        })?;
+        self.build_nix_image(rebuild)?;
 
         let profile = format!("{NIX_PROFILES}/{}", self.repo_slug);
         let stamp = self.nix_stamp(&harness)?;
@@ -969,6 +964,55 @@ impl Ramekin {
             (Some(_), Ok(_)) => "changed; the next launch rebuilds".to_string(),
         };
         println!("  profile {NIX_PROFILES}/{}: {state}", self.repo_slug);
+    }
+
+    /// Build the nix bootstrap image.
+    fn build_nix_image(&self, rebuild: bool) -> Result<()> {
+        fs_err::create_dir_all(&self.cache_dir).into_diagnostic()?;
+        let dockerfile = self.cache_dir.join("Dockerfile.nix");
+        fs_err::write(&dockerfile, NIX_DOCKERFILE).into_diagnostic()?;
+        info!("building nix bootstrap image");
+        self.config.runtime.value.build(&runtime::Build {
+            tag: NIX_IMAGE,
+            dockerfile: &dockerfile,
+            context: &self.cache_dir,
+            no_cache: rebuild,
+            pull: rebuild,
+            github_token: None,
+        })
+    }
+
+    /// `ramekin gc`: drop old profile generations and collect the store,
+    /// from a container that mounts the volume and nothing else. A running
+    /// session's paths are invisible to the collector (its build phase
+    /// may be mid-build, and its profile may be one generation behind), so
+    /// gc refuses while any container has the volume mounted.
+    fn gc(&self) -> Result<()> {
+        let runtime = self.config.runtime.value;
+        if runtime != runtime::Runtime::Docker {
+            bail!("`ramekin gc` runs only under the docker runtime for now (selected: {runtime})");
+        }
+        let users = runtime.volume_users(NIX_VOLUME)?;
+        if !users.is_empty() {
+            bail!(
+                "the {NIX_VOLUME} volume is in use by {}; stop those sessions first",
+                users.join(", ")
+            );
+        }
+        self.build_nix_image(false)?;
+        runtime.run_oneshot(&runtime::Oneshot {
+            name: &format!("ramekin-{}-gc", session_id()),
+            image: NIX_IMAGE,
+            entrypoint: "sh",
+            command: &["-c".to_string(), NIX_GC_SCRIPT.to_string()],
+            binds: &[],
+            volumes: &[runtime::Volume {
+                name: NIX_VOLUME,
+                target: "/nix",
+                read_only: false,
+            }],
+            env: &[],
+        })
     }
 
     /// Where the host keeps this repo's last nix build stamp.
