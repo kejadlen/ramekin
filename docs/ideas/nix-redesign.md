@@ -1,6 +1,8 @@
 # Nix redesign
 
-Status: proposed (2026-11) — nothing implemented yet. Assumes every repo
+Status: proposed (2026-11). Step 1 of the sequencing is done: the harness
+flake template is at `nix/harness/`, and the placeholder project at
+`nix/empty-project/`. Assumes every repo
 ramekin runs against carries a `flake.nix`, and that jj repos are colocated
 (so nix sees a `.git`).
 
@@ -51,7 +53,15 @@ It follows the three tiers from `../config-redesign.md`:
 ### The harness flake
 
 The harness takes the project as an input it never resolves for real —
-ramekin overrides it per session — and builds one shell:
+ramekin overrides it per session — and builds a shell per agent. The
+sketch below is the original; `nix/harness/flake.nix` is the current
+version, which differs in two ways: each agent gets its own shell
+(`devShells.<system>.<agent>`, plus a tools-only `default`), so a session
+carries only the agent it runs; and the harness extends the project's
+shell with `overrideAttrs` rather than `inputsFrom`, so the repo's env
+vars, shellHook, and PATH order stay exactly as the repo wrote them, with
+harness packages after its own. (`mkShell` puts `packages` ahead of
+`inputsFrom`, so the sketch would have put the harness first.)
 
 ```nix
 {
@@ -89,18 +99,21 @@ ramekin overrides it per session — and builds one shell:
   built-in libgit2 (2.20+; confirm against the chosen static build), so the
   bootstrap doesn't need a `git` binary, and git's version moves with
   everything else in `flake.lock`.
-- **PATH order is the harness author's call**, made inside one `mkShell`.
-  The sketch puts project tools first, so a repo that pins its own node or
-  git wins.
+- **The repo wins.** The harness only appends to the project's shell: a
+  repo that pins its own node or git keeps it first on PATH, and nothing
+  the repo sets is overridden.
 - **Repos without a flake** just aren't overridden: the placeholder is an
   empty flake ramekin publishes at `nix/empty-project/` (`outputs = _: {}`),
   and the `optional` guard yields the harness tools alone. The same guard
   covers a flake that defines no linux devShell — `ramekin config` should
   say so rather than leave it silent.
-- **ranger** isn't in nixpkgs; it needs a flake output of its own (it's
-  ours) or a `fetchurl` of its release in the harness.
-- Ramekin can ship the sketch above as a template:
-  `nix flake init -t github:kejadlen/ramekin`.
+- **ranger** isn't in nixpkgs (nixpkgs' `ranger` is the file manager). The
+  template takes its release tarballs as non-flake inputs, one per system,
+  and patches the glibc binary with `autoPatchelfHook`. The lock pins the
+  hash, and `nix flake update` moves it to the latest release.
+- Ramekin ships the template at `nix/harness/flake.nix`, to copy into
+  dotfiles. A root `templates` output (`nix flake init -t`) would mean a
+  root flake, which isn't worth it for one file.
 
 ### Session
 
@@ -115,7 +128,7 @@ and repos, with the harness dir mounted read-only (target TBD, e.g.
    into a per-repo profile and exits:
 
    ```sh
-   nix develop /root/.config/ramekin \
+   nix develop /root/.config/ramekin#<agent> \
      --override-input project /workspace/<slug> \
      --no-write-lock-file \
      --profile /nix/var/ramekin/<slug> \
@@ -325,7 +338,7 @@ that masks don't cover tracked files once a flake is evaluated.
 ## Sequencing
 
 1. Write the harness flake (and `nix/empty-project/`), and check it covers
-   everything `assets/Dockerfile` installs. No ramekin changes.
+   everything `assets/Dockerfile` installs. No ramekin changes. *(Done.)*
 2. Bootstrap image + store volume + the two-phase session (build container,
    then a read-only-store agent container), behind a KDL switch
    (`toolchain "nix"`), alongside the Dockerfile path.
@@ -349,9 +362,15 @@ that masks don't cover tracked files once a flake is evaluated.
 - **Bootstrapping an empty volume.** Docker seeds a named volume from the
   image on first mount; Apple may not. Installing nix outside `/nix` is
   meant to make an empty store fine either way — verify.
-- **Packaging pi.** Is there a maintained, daily-bumped packaging (numtide's
-  `llm-agents.nix` may cover both agents — unchecked), or do we
-  `buildNpmPackage` it ourselves?
+- **Packaging the agents.** nixpkgs has both: `pi-coding-agent` (1.6.0 on
+  2026-11-23's unstable, built from `earendil-works/pi`, so it's the
+  maintained package) and `claude-code` (2.1.330, two patch releases behind
+  that day). The template uses those. `claude-code` is unfree, so
+  cache.nixos.org doesn't carry it, and every machine builds it by
+  downloading the release from `downloads.claude.ai`; that host goes on
+  the firewall allowlist for the build phase. If nixpkgs lags too much,
+  numtide's `llm-agents.nix` is the daily-bumped alternative (still
+  unchecked).
 - **New files in colocated jj repos.** Nix only sees git-tracked files; a
   file that's new in jj's working-copy commit may not be in git's index, so
   a `flake.nix` importing a just-added `.nix` file could fail to evaluate.

@@ -18,6 +18,9 @@ assets/
   Dockerfile            # Base image: both agents (+ IS_SANDBOX, RAMEKIN)
   claude-managed-settings.json  # Mounted into Claude sessions: bypass-permissions mode
   ramekin-prompt.md     # System prompt template appended inside the container
+nix/
+  harness/flake.nix     # Template harness flake (agent tools over the project devShell); not yet used by the CLI
+  empty-project/flake.nix  # The harness's placeholder `project` input: no outputs
 clippy.toml             # Disallows std::fs in favor of fs-err
 justfile                # Local dev tasks (check, fmt, clippy, test, install)
 .github/workflows/
