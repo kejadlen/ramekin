@@ -8,7 +8,7 @@ The project workspace is bind-mounted at `{{WORKSPACE_PATH}}` (the container sta
 
 ## Filesystem
 
-The container filesystem is ephemeral. Any files written outside `{{WORKSPACE_PATH}}` will be lost when the session ends. System packages installed with `apt-get` do not persist across sessions — use a custom `.ramekin/Dockerfile` to add permanent dependencies.
+The container filesystem is ephemeral. Any files written outside `{{WORKSPACE_PATH}}` will be lost when the session ends. {{TOOLS}}
 
 ## Reporting configuration problems
 
