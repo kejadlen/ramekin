@@ -24,6 +24,20 @@ impl fmt::Display for Runtime {
     }
 }
 
+impl std::str::FromStr for Runtime {
+    type Err = miette::Report;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "docker" => Ok(Self::Docker),
+            "apple" => Ok(Self::Apple),
+            other => {
+                bail!("unknown runtime `{other}` (expected `docker` or `apple`)");
+            }
+        }
+    }
+}
+
 /// An image to build.
 pub struct Build<'a> {
     pub tag: &'a str,
@@ -65,16 +79,6 @@ pub struct Session<'a> {
 }
 
 impl Runtime {
-    pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "docker" => Ok(Self::Docker),
-            "apple" => Ok(Self::Apple),
-            other => {
-                bail!("unknown runtime `{other}` (expected `docker` or `apple`)");
-            }
-        }
-    }
-
     pub fn name(&self) -> &'static str {
         match self {
             Self::Docker => "docker",
@@ -481,9 +485,9 @@ mod tests {
     #[test]
     fn runtime_names_round_trip() {
         for runtime in [Runtime::Docker, Runtime::Apple] {
-            assert_eq!(Runtime::parse(runtime.name()).unwrap(), runtime);
+            assert_eq!(runtime.name().parse::<Runtime>().unwrap(), runtime);
         }
-        let err = Runtime::parse("podman").unwrap_err();
+        let err = "podman".parse::<Runtime>().unwrap_err();
         assert!(err.to_string().contains("podman"), "{err}");
     }
 

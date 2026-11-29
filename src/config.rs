@@ -903,8 +903,7 @@ fn parse_config(content: &str) -> Result<RawConfig> {
                     node.children().is_none(),
                     "`runtime` takes a value (runtime \"apple\"), not a block"
                 );
-                raw.runtimes
-                    .push(Runtime::parse(&single_string_arg(node)?)?);
+                raw.runtimes.push(single_string_arg(node)?.parse()?);
             }
             // `profile "name" { ... }` defines; `profile "name"` selects.
             "profile" => match parse_profile(node)? {
