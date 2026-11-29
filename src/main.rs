@@ -848,12 +848,6 @@ impl Ramekin {
     /// session's. Returns the profile's container path.
     fn build_nix_env(&self, rebuild: bool, session_id: &str) -> Result<String> {
         let runtime = self.config.runtime.value;
-        if runtime != runtime::Runtime::Docker {
-            bail!(
-                "toolchain \"nix\" runs only under the docker runtime for now \
-                 (selected: {runtime})"
-            );
-        }
         let harness = self
             .xdg
             .get_config_home()
@@ -873,6 +867,45 @@ impl Ramekin {
 
         let profile = format!("{NIX_PROFILES}/{}", self.repo_slug);
         let stamp = self.nix_stamp(&harness)?;
+
+        // Under Apple each container is a VM with its own mount of the
+        // volume's ext4 image, so the store must not change under a
+        // reader: no session starts during a build or gc, and no build
+        // starts while anything else has the volume.
+        let exclusive = !runtime.shares_volumes_live();
+        let users = if exclusive {
+            runtime.volume_users(NIX_VOLUME)?
+        } else {
+            Vec::new()
+        };
+        if let Some(writer) = users
+            .iter()
+            .find(|name| name.ends_with("-build") || name.ends_with("-gc"))
+        {
+            bail!("{writer} is writing the nix store; relaunch once it finishes");
+        }
+
+        // The stamp check also runs in the build container, which is the
+        // one to trust; skipping the container on the host saves a VM
+        // start, and is what lets Apple sessions share the store.
+        let built = fs_err::read_to_string(self.nix_stamp_path()).ok();
+        if !rebuild
+            && built.as_deref() == Some(stamp.as_str())
+            && runtime.volume_exists(NIX_VOLUME)?
+        {
+            info!(%profile, "nix environment is up to date");
+            return Ok(profile);
+        }
+        if !users.is_empty() {
+            bail!(
+                "the nix environment needs a rebuild, but {} {} using the store; \
+                 under the apple runtime a rebuild needs it to itself, so stop \
+                 them first",
+                users.join(", "),
+                if users.len() == 1 { "is" } else { "are" },
+            );
+        }
+
         let command = nix_build_command(
             &profile,
             self.workspace
@@ -989,9 +1022,6 @@ impl Ramekin {
     /// gc refuses while any container has the volume mounted.
     fn gc(&self) -> Result<()> {
         let runtime = self.config.runtime.value;
-        if runtime != runtime::Runtime::Docker {
-            bail!("`ramekin gc` runs only under the docker runtime for now (selected: {runtime})");
-        }
         let users = runtime.volume_users(NIX_VOLUME)?;
         if !users.is_empty() {
             bail!(

@@ -343,7 +343,8 @@ that masks don't cover tracked files once a flake is evaluated.
 2. Bootstrap image + store volume + the two-phase session (build container,
    then a read-only-store agent container), behind a KDL switch
    (`toolchain "nix"`), alongside the Dockerfile path. *(Done for Docker.
-   Apple and N1's build users are still open.)*
+   Apple is written but untested on a Mac; N1's build users are still
+   open.)*
 3. Dev profile caching, `--rebuild` semantics, `ramekin config` reporting,
    `ramekin gc`, prompt update. *(Done.)*
 4. Flip the default; warn when a `.ramekin/Dockerfile` is present.
@@ -391,9 +392,19 @@ built profile with `/nix` mounted read-only.
   root until then), keeps the current one and its bash, and runs
   `nix store gc`. It refuses while any container, running or stopped,
   mounts the volume.
-- **Not yet:** the Apple runtime (`ramekin` refuses), N1's build users
-  (builds run unsandboxed as root in the build container), and checking
-  libgit2's ownership checks when the host user isn't root.
+- **Apple volumes are per-VM disk images.** A named volume is an ext4
+  image that each container's VM mounts as a block device, so two VMs
+  writing it corrupt it, and a reader can see a stale or torn filesystem
+  while another VM writes. Ramekin keeps one writer at a time: the host
+  skips the build container when its stamp copy matches, so up-to-date
+  sessions share the store read-only; a rebuild or `ramekin gc` refuses
+  while anything else holds the volume; and no session starts while a
+  build or gc does. Docker volumes are directories on one kernel, so
+  Docker has none of these limits.
+- **Not yet:** testing Apple on a Mac (volume auto-creation, read-only
+  ext4 mounts in several VMs, `container list`'s JSON, libgit2's
+  ownership check over virtiofs), and N1's build users (builds run
+  unsandboxed as root in the build container).
 
 ## Open questions
 
@@ -403,11 +414,14 @@ built profile with `/nix` mounted read-only.
 - **Build users in the build container.** Does a per-container
   nix-daemon with `nixbld` users (N1) work in both runtimes without extra
   capabilities, and how much does it add to a cold build phase?
-- **Apple containers and shared volumes.** Does nix's sqlite locking hold
-  when concurrent Apple-runtime build containers share the store volume?
-  Only build phases write, which narrows the window. Unverified.
+- **Apple containers and shared volumes.** Answered by design rather
+  than locking: one writer at a time (see "What step 2 found"). If
+  rebuilds that wait on other sessions get annoying, the alternatives are
+  a per-session copy-on-write clone of the volume image or a store on a
+  bind-mounted host directory, which APFS's case-insensitivity makes
+  unattractive.
 - **Bootstrapping an empty volume.** Works under Docker, with nix outside
-  `/nix`. Apple is unverified.
+  `/nix`. Apple auto-creates a named volume on first use; untested.
 - **Packaging the agents.** nixpkgs has both: `pi-coding-agent` (1.6.0 on
   2026-11-23's unstable, built from `earendil-works/pi`, so it's the
   maintained package) and `claude-code` (2.1.330, two patch releases behind
