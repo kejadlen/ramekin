@@ -345,7 +345,7 @@ that masks don't cover tracked files once a flake is evaluated.
    (`toolchain "nix"`), alongside the Dockerfile path. *(Done for Docker.
    Apple and N1's build users are still open.)*
 3. Dev profile caching, `--rebuild` semantics, `ramekin config` reporting,
-   `ramekin gc`, prompt update.
+   `ramekin gc`, prompt update. *(Done except `ramekin gc`.)*
 4. Flip the default; warn when a `.ramekin/Dockerfile` is present.
 5. Delete the Dockerfile path. Ramekin's own `.ramekin/Dockerfile` (rustup)
    is replaced by a `devShells.default` in this repo's flake.
@@ -375,8 +375,14 @@ built profile with `/nix` mounted read-only.
 - **The fetcher cache lives in the volume** (`XDG_CACHE_HOME` under
   `/nix/var/ramekin/cache` in the build phase), so locked inputs aren't
   downloaded again on every launch.
-- **The build phase runs every launch** until profile caching lands
-  (step 3). A warm relaunch is one evaluation and a no-op build.
+- **The build phase skips itself** when a stamp of what it reads (the
+  build script, the agent, every harness file, the repo's tracked `*.nix`
+  files and `flake.lock`) matches the one beside the profile. It still
+  starts one container to check, which keeps a deleted volume from being
+  trusted; a warm relaunch measured about 5 seconds including the image
+  check. The stamp over-invalidates on purpose: any harness file,
+  KDL included, forces a rebuild. Reporting a project flake with no linux
+  devShell still needs an evaluation, so `ramekin config` doesn't yet.
 - **The whole harness dir is copied into the store.** It isn't a git
   repo inside the container, so nix copies all of `~/.config/ramekin/`,
   KDL files included, into the shared store. Literal env values in KDL

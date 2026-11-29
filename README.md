@@ -96,6 +96,8 @@ It needs a harness flake at `~/.config/ramekin/flake.nix`; start from [`nix/harn
 1. **Build.** A short-lived container with the store writable and the workspace and harness read-only (no agent, no env, no agent state) builds the harness shell named after the session's agent (or `default`) into a per-repo profile. A repo with a `flake.nix` is swapped in for the harness's empty placeholder.
 2. **Run.** The agent's container mounts the store read-only and runs the agent inside that profile.
 
+The build phase is skipped when nothing it reads has changed: the harness dir, the repo's tracked `*.nix` files and `flake.lock`, and the agent. `ramekin config` says whether the next launch rebuilds, and `ramekin run --rebuild` forces it.
+
 Under `toolchain "nix"`, `.ramekin/Dockerfile` is ignored, and the agent can't install tools itself: missing project tools go in the repo's `flake.nix`, picked up on the next launch. See [docs/ideas/nix-redesign.md](docs/ideas/nix-redesign.md) for the design and its threat model.
 
 ### Agent config

@@ -32,6 +32,15 @@ const NIX_PROFILES: &str = "/nix/var/ramekin";
 /// Where the host's harness flake dir mounts in the build phase.
 const HARNESS_TARGET: &str = "/root/.config/ramekin";
 
+/// The prompt's note on adding tools, per toolchain.
+const PROMPT_TOOLS_DOCKERFILE: &str = "System packages installed with `apt-get` do not persist \
+    across sessions — use a custom `.ramekin/Dockerfile` to add permanent dependencies.";
+const PROMPT_TOOLS_NIX: &str = "Tools come from nix: the project's own `flake.nix` \
+    (`devShells.default`) plus a harness the user maintains on the host. `/nix` is read-only, \
+    so `nix shell`, `nix profile install`, and other store writes fail. Add a missing project \
+    tool to the repo's `flake.nix`; it's picked up on the next launch. A problem with a tool \
+    the project's flake doesn't provide belongs in the outbox.";
+
 const VERSION: &str = env!("RAMEKIN_VERSION");
 
 /// Tag of the base image. One image carries both agents — the generated
@@ -65,7 +74,8 @@ struct Cli {
 enum Cmd {
     /// Start a containerized agent session
     Run {
-        /// Force a full image rebuild (ignores Docker layer cache)
+        /// Force a full image rebuild (ignores Docker layer cache), and under
+        /// `toolchain "nix"` rebuild the dev profile too
         #[arg(long)]
         rebuild: bool,
     },
@@ -658,6 +668,9 @@ impl Ramekin {
             "  {} (selected by {})",
             self.config.toolchain.value, self.config.toolchain.scope
         );
+        if self.config.toolchain.value == runtime::Toolchain::Nix {
+            self.print_nix_status();
+        }
 
         println!();
         println!("Ramekin directories");
@@ -864,6 +877,7 @@ impl Ramekin {
         })?;
 
         let profile = format!("{NIX_PROFILES}/{}", self.repo_slug);
+        let stamp = self.nix_stamp(&harness)?;
         let command = nix_build_command(
             &profile,
             self.workspace
@@ -905,9 +919,67 @@ impl Ramekin {
                     name: "XDG_CACHE_HOME".to_string(),
                     value: Some(format!("{NIX_PROFILES}/cache")),
                 },
+                config::EnvVar {
+                    name: "RAMEKIN_STAMP".to_string(),
+                    value: Some(stamp.clone()),
+                },
+                config::EnvVar {
+                    name: "RAMEKIN_REBUILD".to_string(),
+                    value: Some(if rebuild { "1" } else { "" }.to_string()),
+                },
             ],
         })?;
+        // A host copy, so `ramekin config` can say whether the next launch
+        // rebuilds. The volume's copy is the one the build phase trusts.
+        let host_stamp = self.nix_stamp_path();
+        if let Some(parent) = host_stamp.parent() {
+            fs_err::create_dir_all(parent).into_diagnostic()?;
+        }
+        fs_err::write(&host_stamp, &stamp).into_diagnostic()?;
         Ok(profile)
+    }
+
+    /// The nix toolchain's inputs and whether the next launch rebuilds.
+    fn print_nix_status(&self) {
+        let Some(harness) = self.xdg.get_config_home() else {
+            return;
+        };
+        let flake = harness.join("flake.nix");
+        let mark = |present: bool| if present { "✓" } else { "✗" };
+        println!("  {} harness {}", mark(flake.is_file()), flake.display());
+        let project = self.workspace.join("flake.nix");
+        println!(
+            "  {} project {}{}",
+            mark(project.is_file()),
+            project.display(),
+            if project.is_file() {
+                ""
+            } else {
+                " (harness tools only)"
+            }
+        );
+        if !flake.is_file() {
+            return;
+        }
+        let built = fs_err::read_to_string(self.nix_stamp_path()).ok();
+        let state = match (built, self.nix_stamp(&harness)) {
+            (_, Err(e)) => format!("unknown ({e})"),
+            (None, Ok(_)) => "not built yet".to_string(),
+            (Some(built), Ok(now)) if built == now => "up to date".to_string(),
+            (Some(_), Ok(_)) => "changed; the next launch rebuilds".to_string(),
+        };
+        println!("  profile {NIX_PROFILES}/{}: {state}", self.repo_slug);
+    }
+
+    /// Where the host keeps this repo's last nix build stamp.
+    fn nix_stamp_path(&self) -> PathBuf {
+        self.data_home
+            .join(format!("repos/{}/nix-stamp", self.repo_slug))
+    }
+
+    /// This session's nix build stamp; see the free `nix_stamp`.
+    fn nix_stamp(&self, harness: &Path) -> Result<String> {
+        nix_stamp(harness, &self.workspace, &self.config.agent().name)
     }
 
     fn run(&self, rebuild: bool, agent_args: &[String]) -> Result<()> {
@@ -944,7 +1016,13 @@ impl Ramekin {
             .wrap_err("failed to create session directory")?;
         self.agent_state.prepare_session(&session_dir)?;
 
-        let prompt = RAMEKIN_PROMPT.replace("{{WORKSPACE_PATH}}", &self.workspace_target);
+        let tools = match self.config.toolchain.value {
+            runtime::Toolchain::Dockerfile => PROMPT_TOOLS_DOCKERFILE,
+            runtime::Toolchain::Nix => PROMPT_TOOLS_NIX,
+        };
+        let prompt = RAMEKIN_PROMPT
+            .replace("{{WORKSPACE_PATH}}", &self.workspace_target)
+            .replace("{{TOOLS}}", tools);
         fs_err::write(session_dir.join("ramekin-prompt.md"), prompt).into_diagnostic()?;
 
         let outbox_dir =
@@ -1144,6 +1222,76 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(PRIME);
     }
     hash
+}
+
+/// Fingerprint of everything the nix build phase reads: the build
+/// script, the agent, every file in the harness dir, and the repo's tracked
+/// `*.nix` files and `flake.lock` (nix copies only tracked files, but reads
+/// their working-tree contents). A repo without a flake contributes
+/// nothing.
+fn nix_stamp(harness: &Path, workspace: &Path, agent: &str) -> Result<String> {
+    let mut files = Vec::new();
+    collect_files(harness, harness, &mut files)?;
+    let mut inputs: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .map(|rel| (format!("harness/{}", rel.display()), harness.join(rel)))
+        .collect();
+    if workspace.join("flake.nix").is_file() {
+        for rel in tracked_nix_files(workspace) {
+            inputs.push((format!("project/{rel}"), workspace.join(rel)));
+        }
+    }
+    inputs.sort();
+    let mut bytes = Vec::new();
+    for part in [NIX_BUILD_SCRIPT, agent] {
+        bytes.extend_from_slice(part.as_bytes());
+        bytes.push(0);
+    }
+    for (label, path) in inputs {
+        bytes.extend_from_slice(label.as_bytes());
+        bytes.push(0);
+        // A tracked file deleted from the working tree hashes as absent.
+        if let Ok(contents) = fs_err::read(&path) {
+            bytes.extend_from_slice(&contents.len().to_le_bytes());
+            bytes.extend_from_slice(&contents);
+        }
+        bytes.push(0);
+    }
+    Ok(format!("{:016x}", fnv1a_64(&bytes)))
+}
+
+/// Every regular file under `dir`, relative to `base`, following symlinks
+/// the way nix does when it copies the harness dir.
+fn collect_files(base: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs_err::read_dir(dir).into_diagnostic()? {
+        let path = entry.into_diagnostic()?.path();
+        if path.is_dir() {
+            collect_files(base, &path, files)?;
+        } else if path.is_file() {
+            files.push(path.strip_prefix(base).into_diagnostic()?.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+/// The repo's git-tracked `*.nix` files and `flake.lock`, relative to the
+/// workspace. Falls back to the top-level flake files when git can't say.
+fn tracked_nix_files(workspace: &Path) -> Vec<String> {
+    let listed = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["ls-files", "-z", "--", "*.nix", "*flake.lock"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            out.stdout
+                .split(|&b| b == 0)
+                .filter(|name| !name.is_empty())
+                .map(|name| String::from_utf8_lossy(name).into_owned())
+                .collect::<Vec<_>>()
+        });
+    listed.unwrap_or_else(|| vec!["flake.nix".to_string(), "flake.lock".to_string()])
 }
 
 /// Create a slug for a workspace path: `<dirname>-<hash>`.
@@ -1467,6 +1615,48 @@ mod tests {
             &with[5..],
             ["--override-input", "project", "/workspace/x-1"]
         );
+    }
+
+    #[test]
+    fn nix_stamp_tracks_what_the_build_reads() {
+        let harness = tempfile::tempdir().unwrap();
+        fs_err::write(harness.path().join("flake.nix"), "{ }").unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let ws = workspace.path();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(ws)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        fs_err::write(ws.join("flake.nix"), "{ a }").unwrap();
+        fs_err::write(ws.join("notes.txt"), "x").unwrap();
+        git(&["add", "flake.nix", "notes.txt"]);
+
+        let stamp = || nix_stamp(harness.path(), ws, "pi").unwrap();
+        let base = stamp();
+        assert_eq!(stamp(), base, "deterministic");
+        assert_ne!(nix_stamp(harness.path(), ws, "claude").unwrap(), base);
+
+        // Non-nix files and untracked nix files don't matter.
+        fs_err::write(ws.join("notes.txt"), "y").unwrap();
+        fs_err::write(ws.join("scratch.nix"), "{ }").unwrap();
+        assert_eq!(stamp(), base);
+
+        // The working-tree contents of a tracked nix file do.
+        fs_err::write(ws.join("flake.nix"), "{ b }").unwrap();
+        let edited = stamp();
+        assert_ne!(edited, base);
+
+        // So does any file in the harness dir.
+        fs_err::write(harness.path().join("config.kdl"), "toolchain \"nix\"").unwrap();
+        assert_ne!(stamp(), edited);
     }
 
     #[test]
