@@ -86,9 +86,7 @@ enum OutboxCmd {
 }
 
 fn main() -> Result<()> {
-    miette::set_hook(Box::new(|_| {
-        Box::new(miette::MietteHandlerOpts::new().build())
-    }))?;
+    miette::set_panic_hook();
     tracing_subscriber::registry()
         .with(fmt::layer())
         .with(EnvFilter::from_default_env())
