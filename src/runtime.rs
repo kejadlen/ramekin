@@ -180,15 +180,16 @@ impl Runtime {
 
     /// Run a one-shot container to completion.
     pub fn run_oneshot(&self, oneshot: &Oneshot) -> Result<()> {
-        let Self::Docker = self else {
-            bail!("the {self} runtime can't run nix build containers yet");
+        let args = match self {
+            Self::Docker => docker_oneshot_args(oneshot)?,
+            Self::Apple => apple_oneshot_args(oneshot)?,
         };
-        let status = Command::new("docker")
-            .args(docker_oneshot_args(oneshot)?)
+        let status = Command::new(self.program())
+            .args(args)
             .stdin(Stdio::null())
             .status()
             .into_diagnostic()
-            .wrap_err("failed to run `docker run`")?;
+            .wrap_err_with(|| format!("failed to run `{} run`", self.program()))?;
         if !status.success() {
             bail!("{} failed ({status})", oneshot.name);
         }
@@ -198,9 +199,20 @@ impl Runtime {
     /// Names of the containers, running or stopped, that mount a named
     /// volume.
     pub fn volume_users(&self, volume: &str) -> Result<Vec<String>> {
-        let Self::Docker = self else {
-            bail!("the {self} runtime can't list volume users yet");
-        };
+        if let Self::Apple = self {
+            let output = Command::new("container")
+                .args(["list", "--all", "--format", "json"])
+                .output()
+                .into_diagnostic()
+                .wrap_err("failed to run `container list`")?;
+            if !output.status.success() {
+                bail!(
+                    "`container list` failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            return apple_volume_users(&String::from_utf8_lossy(&output.stdout), volume);
+        }
         let output = Command::new("docker")
             .args(["ps", "--all", "--format", "{{.Names}}", "--filter"])
             .arg(format!("volume={volume}"))
@@ -218,6 +230,26 @@ impl Runtime {
             .filter(|line| !line.is_empty())
             .map(str::to_string)
             .collect())
+    }
+
+    /// Whether a named volume exists.
+    pub fn volume_exists(&self, volume: &str) -> Result<bool> {
+        let status = Command::new(self.program())
+            .args(["volume", "inspect", volume])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to run `{} volume inspect`", self.program()))?;
+        Ok(status.success())
+    }
+
+    /// Whether every VM or container mounting a named volume sees the same
+    /// filesystem. Docker volumes are directories on one kernel; an Apple
+    /// volume is an ext4 disk image attached to each container's own VM,
+    /// so a writer must have it to itself.
+    pub fn shares_volumes_live(&self) -> bool {
+        matches!(self, Self::Docker)
     }
 
     fn program(&self) -> &'static str {
@@ -242,9 +274,6 @@ fn apple_run(session: &Session) -> Result<ExitStatus> {
 }
 
 fn apple_run_args(session: &Session) -> Result<Vec<String>> {
-    if !session.volumes.is_empty() {
-        bail!("the apple runtime can't mount the nix store volume yet");
-    }
     let mut args: Vec<String> = ["run", "-it", "--rm", "--name", session.name]
         .into_iter()
         .chain(["--workdir", session.working_dir])
@@ -252,21 +281,7 @@ fn apple_run_args(session: &Session) -> Result<Vec<String>> {
         .map(str::to_string)
         .collect();
 
-    // `--mount type=bind` rejects single files, which ramekin mounts plenty
-    // of; `-v` takes both, at the cost of the colon-delimited short form.
-    for bind in session.binds {
-        let source = host_path(&bind.source)?;
-        if source.contains(':') || bind.target.contains(':') {
-            bail!(
-                "can't mount {source} at {}: the apple runtime's -v syntax can't \
-                 express a path containing a colon",
-                bind.target
-            );
-        }
-        let mode = if bind.writable { "" } else { ":ro" };
-        args.push("-v".into());
-        args.push(format!("{source}:{}{mode}", bind.target));
-    }
+    args.extend(apple_mount_args(session.binds, session.volumes)?);
 
     // Binding the host's /dev/null doesn't survive the VM boundary (reads
     // fail with ENXIO), so masks use the runtime's own: `--masked-path`
@@ -295,6 +310,95 @@ fn apple_run_args(session: &Session) -> Result<Vec<String>> {
     args.push(session.image.to_string());
     args.extend(session.command.iter().cloned());
     Ok(args)
+}
+
+/// `-v` flags for binds and named volumes. `--mount type=bind` rejects
+/// single files, which ramekin mounts plenty of; `-v` takes both, at the
+/// cost of the colon-delimited short form.
+fn apple_mount_args(binds: &[config::ResolvedMount], volumes: &[Volume]) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    for bind in binds {
+        let source = host_path(&bind.source)?;
+        if source.contains(':') || bind.target.contains(':') {
+            bail!(
+                "can't mount {source} at {}: the apple runtime's -v syntax can't \
+                 express a path containing a colon",
+                bind.target
+            );
+        }
+        let mode = if bind.writable { "" } else { ":ro" };
+        args.push("-v".into());
+        args.push(format!("{source}:{}{mode}", bind.target));
+    }
+    for volume in volumes {
+        let mode = if volume.read_only { ":ro" } else { "" };
+        args.push("-v".into());
+        args.push(format!("{}:{}{mode}", volume.name, volume.target));
+    }
+    Ok(args)
+}
+
+fn apple_oneshot_args(oneshot: &Oneshot) -> Result<Vec<String>> {
+    let mut args: Vec<String> = ["run", "--rm", "--name", oneshot.name]
+        .into_iter()
+        .chain(["--entrypoint", oneshot.entrypoint])
+        .map(str::to_string)
+        .collect();
+    args.extend(apple_mount_args(oneshot.binds, oneshot.volumes)?);
+    for var in oneshot.env {
+        args.push("-e".into());
+        args.push(match &var.value {
+            Some(value) => format!("{}={value}", var.name),
+            None => var.name.clone(),
+        });
+    }
+    args.push(oneshot.image.to_string());
+    args.extend(oneshot.command.iter().cloned());
+    Ok(args)
+}
+
+/// The containers in `container list --all --format json` output that
+/// mount `volume`. The JSON schema isn't documented, so this looks for the
+/// volume's name, or its backing image's path, anywhere in each entry.
+fn apple_volume_users(json: &str, volume: &str) -> Result<Vec<String>> {
+    // JSON is YAML, so serde_yaml reads it without another dependency.
+    let containers: serde_yaml::Value = serde_yaml::from_str(json)
+        .into_diagnostic()
+        .wrap_err("failed to parse `container list` output")?;
+    let image_path = format!("/volumes/{volume}/");
+    fn mentions(value: &serde_yaml::Value, name: &str, image_path: &str) -> bool {
+        match value {
+            serde_yaml::Value::String(s) => s == name || s.contains(image_path),
+            serde_yaml::Value::Sequence(items) => {
+                items.iter().any(|v| mentions(v, name, image_path))
+            }
+            serde_yaml::Value::Mapping(map) => map.iter().any(|(k, v)| {
+                // Skip the container's own name, which could equal the
+                // volume's.
+                k.as_str() != Some("id") && mentions(v, name, image_path)
+            }),
+            _ => false,
+        }
+    }
+    let id = |entry: &serde_yaml::Value| {
+        entry
+            .get("configuration")
+            .and_then(|c| c.get("id"))
+            .or_else(|| entry.get("id"))
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap_or("a container")
+            .to_string()
+    };
+    Ok(containers
+        .as_sequence()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|entry| mentions(entry, volume, &image_path))
+                .map(id)
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 fn docker_oneshot_args(oneshot: &Oneshot) -> Result<Vec<String>> {
@@ -681,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn apple_rejects_named_volumes() {
+    fn apple_mounts_named_volumes_with_v() {
         let volumes = [Volume {
             name: "ramekin-nix",
             target: "/nix",
@@ -691,7 +795,78 @@ mod tests {
             volumes: &volumes,
             ..session(&[], &[], &[])
         };
-        assert!(apple_run_args(&session).is_err());
+        let args = apple_run_args(&session).unwrap();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-v" && w[1] == "ramekin-nix:/nix:ro"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn apple_oneshot_renders_a_detached_build() {
+        let binds = [config::ResolvedMount {
+            source: PathBuf::from("/host/repo"),
+            target: "/workspace/x-1".into(),
+            writable: false,
+        }];
+        let volumes = [Volume {
+            name: "ramekin-nix",
+            target: "/nix",
+            read_only: false,
+        }];
+        let env = [config::EnvVar {
+            name: "RAMEKIN_AGENT".into(),
+            value: Some("pi".into()),
+        }];
+        let command = ["-c".to_string(), "true".to_string()];
+        let args = apple_oneshot_args(&Oneshot {
+            name: "ramekin-test-build",
+            image: "ramekin-nix",
+            entrypoint: "sh",
+            command: &command,
+            binds: &binds,
+            volumes: &volumes,
+            env: &env,
+        })
+        .unwrap();
+        assert_eq!(
+            args,
+            [
+                "run",
+                "--rm",
+                "--name",
+                "ramekin-test-build",
+                "--entrypoint",
+                "sh",
+                "-v",
+                "/host/repo:/workspace/x-1:ro",
+                "-v",
+                "ramekin-nix:/nix",
+                "-e",
+                "RAMEKIN_AGENT=pi",
+                "ramekin-nix",
+                "-c",
+                "true",
+            ]
+        );
+    }
+
+    #[test]
+    fn apple_volume_users_finds_containers_by_volume_name_or_image() {
+        let json = r#"[
+          {"configuration": {"id": "ramekin-a", "mounts": [
+            {"type": {"volume": {"name": "ramekin-nix"}}, "destination": "/nix"}]}},
+          {"configuration": {"id": "ramekin-b", "mounts": [
+            {"source": "/Users/x/Library/Application Support/com.apple.container/volumes/ramekin-nix/volume.img"}]}},
+          {"configuration": {"id": "ramekin-nix", "mounts": []}},
+          {"configuration": {"id": "other", "mounts": [{"source": "/Users/x/src"}]}}
+        ]"#;
+        assert_eq!(
+            apple_volume_users(json, "ramekin-nix").unwrap(),
+            ["ramekin-a", "ramekin-b"]
+        );
+        assert!(apple_volume_users("[]", "ramekin-nix").unwrap().is_empty());
     }
 
     #[test]

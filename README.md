@@ -84,7 +84,7 @@ The Apple runtime needs its system services running (`container system start`). 
 
 ### Toolchain
 
-By default the session's tools come from the base image's Dockerfile, plus a repo's `.ramekin/Dockerfile`. `toolchain "nix"` (experimental, Docker runtime only) takes them from flakes instead:
+By default the session's tools come from the base image's Dockerfile, plus a repo's `.ramekin/Dockerfile`. `toolchain "nix"` (experimental) takes them from flakes instead:
 
 ```kdl
 // ~/.config/ramekin/config.kdl
@@ -97,6 +97,8 @@ It needs a harness flake at `~/.config/ramekin/flake.nix`; start from [`nix/harn
 2. **Run.** The agent's container mounts the store read-only and runs the agent inside that profile.
 
 The build phase is skipped when nothing it reads has changed: the harness dir, the repo's tracked `*.nix` files and `flake.lock`, and the agent. `ramekin config` says whether the next launch rebuilds, and `ramekin run --rebuild` forces it. `ramekin gc` frees space in the store volume, keeping each repo's current profile; it refuses while any session has the volume mounted.
+
+Under the Apple runtime each container is its own VM, and the store volume is a disk image each one mounts, so only one may write it at a time. Sessions share an up-to-date store read-only, but a launch that needs a rebuild, and `ramekin gc`, refuse while another session has the store, and no session starts while a build or gc is running.
 
 Under `toolchain "nix"`, `.ramekin/Dockerfile` is ignored, and the agent can't install tools itself: missing project tools go in the repo's `flake.nix`, picked up on the next launch. See [docs/ideas/nix-redesign.md](docs/ideas/nix-redesign.md) for the design and its threat model.
 
