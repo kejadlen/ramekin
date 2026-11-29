@@ -16,6 +16,8 @@ src/
 build.rs                # Sets RAMEKIN_VERSION from env or git rev
 assets/
   Dockerfile            # Base image: both agents (+ IS_SANDBOX, RAMEKIN)
+  Dockerfile.nix        # Bootstrap image for `toolchain "nix"`: static nix, CA certs, nix.conf
+  nix-build.sh          # The nix build phase, run by `sh -c` in the build container
   claude-managed-settings.json  # Mounted into Claude sessions: bypass-permissions mode
   ramekin-prompt.md     # System prompt template appended inside the container
 nix/
@@ -58,6 +60,7 @@ just           # All four
 - Docker compose config is generated at runtime via `serde_yaml` over a typed `ComposeConfig` struct, not a static file. Volume mounts use the long-form bind syntax (`{type: bind, source, target, read_only}`), ordered lexicographically by target so parents precede children. Passthrough env vars render as bare names in the environment list.
 - One base image (`ramekin-agent`) carries both agents; it has no ENTRYPOINT, and the generated compose config sets `entrypoint` to `pi` or `claude` per session. A project `.ramekin/Dockerfile` builds `FROM ramekin-agent` with a repo-specific tag. Image builds forward a host GitHub token (env vars or `gh auth token`) as a BuildKit secret for API calls.
 - The outbox (`src/outbox.rs`) is the agent's only channel back to shared config: each session mounts a fresh dir at `/root/.ramekin/outbox` where the agent writes Markdown problem reports (not fixes); an `.agent` sidecar written outside the mount records whose config they concern; `ramekin outbox list|show|discard` reviews them.
+- `toolchain "nix"` (`runtime::Toolchain`, Docker only) swaps image builds for a two-phase session: `Ramekin::build_nix_env` builds the bootstrap image and runs `assets/nix-build.sh` in a one-shot container (`Runtime::run_oneshot`) with the `ramekin-nix` volume writable at `/nix`, the workspace and `~/.config/ramekin` read-only, and `RAMEKIN_AGENT` naming the harness shell to build into `/nix/var/ramekin/<slug>`; then the agent container mounts the volume read-only and runs `nix develop <profile> -c <agent> …` with `nix_session_env` (the linked bash on PATH, a read-only local store, no flake registry). The image's `use-sqlite-wal = false` keeps the store database readable from a read-only mount.
 - `Ramekin::resolve` is side-effect free (so `ramekin config` never mutates state); materialization happens in `run` via `AgentState::prepare`/`prepare_session`.
 - The `ramekin-prompt.md` template is rendered per session (`{{WORKSPACE_PATH}}` → the workspace target), mounted read-only at `/root/.ramekin/ramekin-prompt.md`, and passed via `--append-system-prompt` (pi) / `--append-system-prompt-file` (Claude — its plain flag takes a literal string).
 - Version is set at build time via the `RAMEKIN_VERSION` env var (used by CI) or falls back to `<YYYY-MM-DD-HHMM>+<jj change id>-dev`.

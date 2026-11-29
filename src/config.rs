@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use kdl::{KdlDocument, KdlNode};
 use miette::{Context, IntoDiagnostic, Result, bail, ensure, miette};
 
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, Toolchain};
 
 /// Configuration scope, ordered from lowest to highest precedence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -351,6 +351,9 @@ pub struct ScopedConfig {
     pub agent: Agent,
     /// The container runtime, from the highest layer that names one.
     pub runtime: ScopedValue<Runtime>,
+    /// Where the session's tools come from, from the highest layer that
+    /// names one.
+    pub toolchain: ScopedValue<Toolchain>,
 }
 
 impl ScopedConfig {
@@ -469,9 +472,19 @@ impl ScopedConfig {
             scope: Scope::Binary,
             value: Runtime::Docker,
         };
+        let mut toolchain = ScopedValue {
+            scope: Scope::Binary,
+            value: Toolchain::Dockerfile,
+        };
         for builder in &builders {
             if let Some(value) = builder.runtime {
                 runtime = ScopedValue {
+                    scope: builder.scope,
+                    value,
+                };
+            }
+            if let Some(value) = builder.toolchain {
+                toolchain = ScopedValue {
                     scope: builder.scope,
                     value,
                 };
@@ -563,6 +576,7 @@ impl ScopedConfig {
             profile,
             agent,
             runtime,
+            toolchain,
         };
         config.check_configured_mount_sources(&profile_files)?;
         Ok(config)
@@ -732,6 +746,7 @@ struct LayerBuilder {
     cache_names: BTreeSet<CacheName>,
     selection: Option<String>,
     runtime: Option<Runtime>,
+    toolchain: Option<Toolchain>,
 }
 
 impl LayerBuilder {
@@ -752,6 +767,7 @@ impl LayerBuilder {
             cache_names: BTreeSet::new(),
             selection: None,
             runtime: None,
+            toolchain: None,
         }
     }
 
@@ -853,6 +869,15 @@ impl LayerBuilder {
             );
             self.runtime = Some(runtime);
         }
+        for toolchain in raw.toolchains {
+            ensure!(
+                self.toolchain.is_none(),
+                "{}: the {} layer selects a toolchain twice",
+                file.display(),
+                self.scope,
+            );
+            self.toolchain = Some(toolchain);
+        }
         Ok(())
     }
 
@@ -881,6 +906,7 @@ struct RawConfig {
     agents: Vec<Agent>,
     selections: Vec<String>,
     runtimes: Vec<Runtime>,
+    toolchains: Vec<Toolchain>,
 }
 
 fn parse_file(path: &Path) -> Result<RawConfig> {
@@ -904,6 +930,13 @@ fn parse_config(content: &str) -> Result<RawConfig> {
                     "`runtime` takes a value (runtime \"apple\"), not a block"
                 );
                 raw.runtimes.push(single_string_arg(node)?.parse()?);
+            }
+            "toolchain" => {
+                ensure!(
+                    node.children().is_none(),
+                    "`toolchain` takes a value (toolchain \"nix\"), not a block"
+                );
+                raw.toolchains.push(single_string_arg(node)?.parse()?);
             }
             // `profile "name" { ... }` defines; `profile "name"` selects.
             "profile" => match parse_profile(node)? {
@@ -1442,6 +1475,10 @@ mod tests {
             runtime: ScopedValue {
                 scope: Scope::Binary,
                 value: Runtime::Docker,
+            },
+            toolchain: ScopedValue {
+                scope: Scope::Binary,
+                value: Toolchain::Dockerfile,
             },
             profile: Profile {
                 name: DEFAULT_PROFILE.into(),
@@ -2325,6 +2362,27 @@ mod tests {
         let err =
             ScopedConfig::load_from(Some(home.path()), workspace.path(), WS, None).unwrap_err();
         assert!(err.to_string().contains("runtime twice"), "{err}");
+    }
+
+    #[test]
+    fn toolchain_defaults_to_dockerfile_and_layers_like_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ScopedConfig::load_from(None, dir.path(), WS, None).unwrap();
+        assert_eq!(config.toolchain.value, Toolchain::Dockerfile);
+        assert_eq!(config.toolchain.scope, Scope::Binary);
+
+        let home = tempfile::tempdir().unwrap();
+        fs_err::write(home.path().join("config.kdl"), "toolchain \"nix\"\n").unwrap();
+        let config = ScopedConfig::load_from(Some(home.path()), dir.path(), WS, None).unwrap();
+        assert_eq!(config.toolchain.value, Toolchain::Nix);
+        assert_eq!(config.toolchain.scope, Scope::User);
+    }
+
+    #[test]
+    fn malformed_toolchain_is_rejected() {
+        assert!(parse_config(r#"toolchain "apt""#).is_err());
+        assert!(parse_config("toolchain").is_err());
+        assert!(parse_config(r#"toolchain "nix" { x }"#).is_err());
     }
 
     #[test]

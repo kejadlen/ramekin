@@ -1,8 +1,9 @@
 # Nix redesign
 
-Status: proposed (2026-11). Step 1 of the sequencing is done: the harness
-flake template is at `nix/harness/`, and the placeholder project at
-`nix/empty-project/`. Assumes every repo
+Status: in progress (2026-11). Steps 1 and 2 of the sequencing are done:
+the harness flake template is at `nix/harness/`, the placeholder project at
+`nix/empty-project/`, and `toolchain "nix"` runs the two-phase session
+under Docker. See "What step 2 found" below. Assumes every repo
 ramekin runs against carries a `flake.nix`, and that jj repos are colocated
 (so nix sees a `.git`).
 
@@ -108,9 +109,9 @@ harness packages after its own. (`mkShell` puts `packages` ahead of
   covers a flake that defines no linux devShell — `ramekin config` should
   say so rather than leave it silent.
 - **ranger** isn't in nixpkgs (nixpkgs' `ranger` is the file manager). The
-  template takes its release tarballs as non-flake inputs, one per system,
-  and patches the glibc binary with `autoPatchelfHook`. The lock pins the
-  hash, and `nix flake update` moves it to the latest release.
+  template takes it from ranger's own flake, following the harness's
+  nixpkgs. There's no binary cache for it, so the first build phase
+  compiles it.
 - Ramekin ships the template at `nix/harness/flake.nix`, to copy into
   dotfiles. A root `templates` output (`nix flake init -t`) would mean a
   root flake, which isn't worth it for one file.
@@ -341,12 +342,48 @@ that masks don't cover tracked files once a flake is evaluated.
    everything `assets/Dockerfile` installs. No ramekin changes. *(Done.)*
 2. Bootstrap image + store volume + the two-phase session (build container,
    then a read-only-store agent container), behind a KDL switch
-   (`toolchain "nix"`), alongside the Dockerfile path.
+   (`toolchain "nix"`), alongside the Dockerfile path. *(Done for Docker.
+   Apple and N1's build users are still open.)*
 3. Dev profile caching, `--rebuild` semantics, `ramekin config` reporting,
    `ramekin gc`, prompt update.
 4. Flip the default; warn when a `.ramekin/Dockerfile` is present.
 5. Delete the Dockerfile path. Ramekin's own `.ramekin/Dockerfile` (rustup)
    is replaced by a `devShells.default` in this repo's flake.
+
+## What step 2 found
+
+Tested end to end under Docker: `ramekin` built the bootstrap image, ran
+the build phase against a repo with a flake, and started pi from the
+built profile with `/nix` mounted read-only.
+
+- **The image is alpine plus a static nix** from Hydra's latest
+  `buildStatic.nix-cli` on master, fetched with `ADD` per architecture.
+  Alpine supplies only `/bin/sh` and the CA bundle.
+- **A read-only store needs three settings.** The agent container opens
+  it as `local?read-only=true` (the `read-only-local-store` feature);
+  without it nix tries to remount `/nix/store` writable and fails. That
+  mode reads only the database file, so the image sets
+  `use-sqlite-wal = false`, or the build phase's writes sit in a WAL the
+  agent can't see. And `flake-registry =` keeps `nix develop` from
+  looking up `nixpkgs` for an interactive bash.
+- **Bash comes from the store.** `nix develop` needs a `bash` on PATH
+  before the shell exists. The build phase links the devShell's
+  `stdenv.shell` beside the profile (`<profile>-bash`, also a GC root),
+  and the agent container puts it first on PATH.
+- **An empty volume bootstraps fine** under Docker, since nix lives
+  outside `/nix`.
+- **The fetcher cache lives in the volume** (`XDG_CACHE_HOME` under
+  `/nix/var/ramekin/cache` in the build phase), so locked inputs aren't
+  downloaded again on every launch.
+- **The build phase runs every launch** until profile caching lands
+  (step 3). A warm relaunch is one evaluation and a no-op build.
+- **The whole harness dir is copied into the store.** It isn't a git
+  repo inside the container, so nix copies all of `~/.config/ramekin/`,
+  KDL files included, into the shared store. Literal env values in KDL
+  become readable from every session; passthrough env doesn't.
+- **Not yet:** the Apple runtime (`ramekin` refuses), N1's build users
+  (builds run unsandboxed as root in the build container), and checking
+  libgit2's ownership checks when the host user isn't root.
 
 ## Open questions
 
@@ -359,9 +396,8 @@ that masks don't cover tracked files once a flake is evaluated.
 - **Apple containers and shared volumes.** Does nix's sqlite locking hold
   when concurrent Apple-runtime build containers share the store volume?
   Only build phases write, which narrows the window. Unverified.
-- **Bootstrapping an empty volume.** Docker seeds a named volume from the
-  image on first mount; Apple may not. Installing nix outside `/nix` is
-  meant to make an empty store fine either way — verify.
+- **Bootstrapping an empty volume.** Works under Docker, with nix outside
+  `/nix`. Apple is unverified.
 - **Packaging the agents.** nixpkgs has both: `pi-coding-agent` (1.6.0 on
   2026-11-23's unstable, built from `earendil-works/pi`, so it's the
   maintained package) and `claude-code` (2.1.330, two patch releases behind
