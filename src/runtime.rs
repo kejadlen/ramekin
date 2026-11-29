@@ -195,6 +195,31 @@ impl Runtime {
         Ok(())
     }
 
+    /// Names of the containers, running or stopped, that mount a named
+    /// volume.
+    pub fn volume_users(&self, volume: &str) -> Result<Vec<String>> {
+        let Self::Docker = self else {
+            bail!("the {self} runtime can't list volume users yet");
+        };
+        let output = Command::new("docker")
+            .args(["ps", "--all", "--format", "{{.Names}}", "--filter"])
+            .arg(format!("volume={volume}"))
+            .output()
+            .into_diagnostic()
+            .wrap_err("failed to run `docker ps`")?;
+        if !output.status.success() {
+            bail!(
+                "`docker ps` failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
     fn program(&self) -> &'static str {
         match self {
             Self::Docker => "docker",
