@@ -22,8 +22,8 @@ FROM alpine:3
 COPY --from=nix /nix-static /usr/local/bin/nix
 
 # Single-user nix as root. Docker's default seccomp profile blocks the user
-# namespaces nix's build sandbox needs, so builds run unsandboxed (N1 in the
-# redesign's threat model). A flake's `nixConfig` can't add substituters or
+# namespaces nix's build sandbox needs, so builds run unsandboxed (R13 in
+# docs/threat-model.md). A flake's `nixConfig` can't add substituters or
 # keys. The agent container mounts the store read-only and opens it as a
 # read-only local store, which reads the database file alone, so the build
 # container mustn't leave writes behind in a WAL.

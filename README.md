@@ -12,7 +12,7 @@ ramekin run --rebuild  # force a full image rebuild
 ramekin -- --model X   # forward extra args to the agent
 ```
 
-Ramekin builds a container image with the agent and its dependencies, starts it with Docker (or [Apple containers](#runtime)), and attaches your terminal. Auth tokens and session history persist across runs.
+Ramekin builds the agent's tools from nix flakes (or a container image, with `toolchain "dockerfile"`), starts a container with Docker (or [Apple containers](#runtime)), and attaches your terminal. Auth tokens and session history persist across runs.
 
 ## How it works
 
@@ -84,14 +84,7 @@ The Apple runtime needs its system services running (`container system start`). 
 
 ### Toolchain
 
-By default the session's tools come from the base image's Dockerfile, plus a repo's `.ramekin/Dockerfile`. `toolchain "nix"` (experimental) takes them from flakes instead:
-
-```kdl
-// ~/.config/ramekin/config.kdl
-toolchain "nix"
-```
-
-It needs a harness flake at `~/.config/ramekin/flake.nix`; start from [`nix/harness/flake.nix`](nix/harness/flake.nix), which builds one shell per agent over the repo's own `devShells.default`. Each launch then runs in two phases against a shared `ramekin-nix` store volume:
+The session's tools come from nix flakes by default. That needs a harness flake at `~/.config/ramekin/flake.nix`; start from [`nix/harness/flake.nix`](nix/harness/flake.nix), which builds one shell per agent over the repo's own `devShells.default`. Each launch then runs in two phases against a shared `ramekin-nix` store volume:
 
 1. **Build.** A short-lived container with the store writable and the workspace and harness read-only (no agent, no env, no agent state) builds the harness shell named after the session's agent (or `default`) into a per-repo profile. A repo with a `flake.nix` is swapped in for the harness's empty placeholder.
 2. **Run.** The agent's container mounts the store read-only and runs the agent inside that profile.
@@ -100,7 +93,14 @@ The build phase is skipped when nothing it reads has changed: the harness dir, t
 
 Under the Apple runtime each container is its own VM, and the store volume is a disk image each one mounts, so only one may write it at a time. Sessions share an up-to-date store read-only, but a launch that needs a rebuild, and `ramekin gc`, refuse while another session has the store, and no session starts while a build or gc is running. Build and gc containers run with 4 GiB of VM memory; the machine default (as low as 1 GiB) is too small for nix builds, where patchelf rewriting a large binary in place can be OOM-killed.
 
-Under `toolchain "nix"`, `.ramekin/Dockerfile` is ignored, and the agent can't install tools itself: missing project tools go in the repo's `flake.nix`, picked up on the next launch. See [docs/ideas/nix-redesign.md](docs/ideas/nix-redesign.md) for the design and its threat model.
+Under nix, `.ramekin/Dockerfile` is ignored (with a warning), and the agent can't install tools itself: missing project tools go in the repo's `flake.nix`, picked up on the next launch. See [docs/ideas/nix-redesign.md](docs/ideas/nix-redesign.md) for the design.
+
+`toolchain "dockerfile"` takes the tools from the base image's Dockerfile instead, plus a repo's `.ramekin/Dockerfile`. It layers like `runtime`, so set it in `~/.config/ramekin/config.kdl` for every repo, or in a repo's `.ramekin/config.kdl` for one that isn't on nix yet:
+
+```kdl
+// .ramekin/config.kdl
+toolchain "dockerfile"
+```
 
 ### Agent config
 

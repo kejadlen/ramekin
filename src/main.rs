@@ -854,13 +854,18 @@ impl Ramekin {
             .ok_or_else(|| miette!("could not determine XDG config home"))?;
         if !harness.join("flake.nix").is_file() {
             bail!(
-                "toolchain \"nix\" needs a harness flake at {}; start from \
-                 nix/harness/flake.nix in the ramekin repo",
+                "toolchain \"nix\" (the default) needs a harness flake at {}; \
+                 start from nix/harness/flake.nix in the ramekin repo, or set \
+                 toolchain \"dockerfile\" in config.kdl to use the base image",
                 harness.join("flake.nix").display()
             );
         }
         if self.custom_dockerfile.is_some() {
-            warn!("ignoring .ramekin/Dockerfile: toolchain \"nix\" takes tools from flakes");
+            warn!(
+                "ignoring .ramekin/Dockerfile: toolchain \"nix\" takes tools from flakes; \
+                 move them to the repo's flake.nix, or set toolchain \"dockerfile\" in \
+                 .ramekin/config.kdl"
+            );
         }
 
         self.build_nix_image(rebuild)?;
