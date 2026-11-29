@@ -480,7 +480,7 @@ impl ScopedConfig {
         };
         let mut toolchain = ScopedValue {
             scope: Scope::Binary,
-            value: Toolchain::Dockerfile,
+            value: Toolchain::Nix,
         };
         for builder in &builders {
             if let Some(value) = builder.runtime {
@@ -1488,7 +1488,7 @@ mod tests {
             },
             toolchain: ScopedValue {
                 scope: Scope::Binary,
-                value: Toolchain::Dockerfile,
+                value: Toolchain::Nix,
             },
             profile: Profile {
                 name: DEFAULT_PROFILE.into(),
@@ -2375,16 +2375,16 @@ mod tests {
     }
 
     #[test]
-    fn toolchain_defaults_to_dockerfile_and_layers_like_runtime() {
+    fn toolchain_defaults_to_nix_and_layers_like_runtime() {
         let dir = tempfile::tempdir().unwrap();
         let config = ScopedConfig::load_from(None, dir.path(), WS, None).unwrap();
-        assert_eq!(config.toolchain.value, Toolchain::Dockerfile);
+        assert_eq!(config.toolchain.value, Toolchain::Nix);
         assert_eq!(config.toolchain.scope, Scope::Binary);
 
         let home = tempfile::tempdir().unwrap();
-        fs_err::write(home.path().join("config.kdl"), "toolchain \"nix\"\n").unwrap();
+        fs_err::write(home.path().join("config.kdl"), "toolchain \"dockerfile\"\n").unwrap();
         let config = ScopedConfig::load_from(Some(home.path()), dir.path(), WS, None).unwrap();
-        assert_eq!(config.toolchain.value, Toolchain::Nix);
+        assert_eq!(config.toolchain.value, Toolchain::Dockerfile);
         assert_eq!(config.toolchain.scope, Scope::User);
     }
 

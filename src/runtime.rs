@@ -44,8 +44,8 @@ impl std::str::FromStr for Runtime {
 pub enum Toolchain {
     /// The base image's Dockerfile, plus an optional `.ramekin/Dockerfile`.
     Dockerfile,
-    /// A bootstrap image with a static nix, the host's harness flake, and
-    /// the repo's own flake, built into a shared store volume.
+    /// The default: a bootstrap image with a static nix, the host's harness
+    /// flake, and the repo's own flake, built into a shared store volume.
     Nix,
 }
 

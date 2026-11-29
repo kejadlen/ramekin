@@ -1,9 +1,9 @@
 # Nix redesign
 
-Status: in progress (2026-11). Steps 1 and 2 of the sequencing are done:
+Status: in progress (2026-11). Steps 1 to 4 of the sequencing are done:
 the harness flake template is at `nix/harness/`, the placeholder project at
-`nix/empty-project/`, and `toolchain "nix"` runs the two-phase session
-under Docker. See "What step 2 found" below. Assumes every repo
+`nix/empty-project/`, and `toolchain "nix"` is the default, running the
+two-phase session under Docker and Apple. See "What step 2 found" below. Assumes every repo
 ramekin runs against carries a `flake.nix`, and that jj repos are colocated
 (so nix sees a `.git`).
 
@@ -239,9 +239,8 @@ updates it.
 
 ## Threat model
 
-How the design changes `../threat-model.md`. That document describes the
-code as it is, so it gets updated when this lands, not before; this section
-is the delta to apply. A6 (the agent is not trusted) still drives
+How the design changes `../threat-model.md`. This delta was applied when
+nix became the default (step 4); N1 and N2 are R13 and R14 there. A6 (the agent is not trusted) still drives
 everything, and one new fact matters throughout: **a project's flake is
 code, and the build phase runs it.** Both the repo author and a hijacked
 agent (which is encouraged to edit `flake.nix`) can write it.
@@ -348,6 +347,9 @@ that masks don't cover tracked files once a flake is evaluated.
 3. Dev profile caching, `--rebuild` semantics, `ramekin config` reporting,
    `ramekin gc`, prompt update. *(Done.)*
 4. Flip the default; warn when a `.ramekin/Dockerfile` is present.
+   *(Done. `toolchain "dockerfile"` opts out. Ramekin's own repo runs on
+   its root flake's `devShells.default`; its `.ramekin/Dockerfile` is
+   ignored until step 5 deletes it.)*
 5. Delete the Dockerfile path. Ramekin's own `.ramekin/Dockerfile` (rustup)
    is replaced by a `devShells.default` in this repo's flake.
 
