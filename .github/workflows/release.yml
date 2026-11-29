@@ -1,29 +1,22 @@
 name: Release
 
 on:
+  workflow_call:
   workflow_dispatch:
-  workflow_run: # zizmor: ignore[dangerous-triggers] -- scoped to main branch, checks conclusion
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
 
 permissions: {}
 
 jobs:
   version:
-    if: >-
-      github.event_name == 'workflow_dispatch'
-      || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      # One job stamps the time so every matrix build agrees on it; HHMM
+      # keeps tags unique across several pushes in a day.
       - name: Calculate version
         id: version
-        run: |
-          CALVER=$(date -u +"%Y-%m-%d")
-          SHORT_SHA="${GITHUB_SHA::7}"
-          echo "version=${CALVER}+${SHORT_SHA}" >> $GITHUB_OUTPUT
+        run: echo "version=$(date -u +%Y-%m-%d-%H%M)+${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
