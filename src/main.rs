@@ -1826,6 +1826,20 @@ mod tests {
     }
 
     #[test]
+    fn builtin_agents_share_the_dotslash_cache() {
+        for agent in config::Agent::builtins() {
+            let state = AgentState::for_agent(&agent, Path::new("/data"), "x-1");
+            let mounts = state.mounts(Path::new("/cache/sessions/abc"));
+            let cache = mounts
+                .iter()
+                .find(|m| m.target == "/root/.cache/dotslash")
+                .unwrap_or_else(|| panic!("{} dotslash cache mount", agent.name));
+            assert_eq!(cache.source, PathBuf::from("/data/agents/dotslash"));
+            assert!(cache.writable);
+        }
+    }
+
+    #[test]
     fn claude_managed_settings_turn_on_bypass_mode() {
         let settings = config::CLAUDE_MANAGED_SETTINGS;
         assert!(settings.contains(r#""defaultMode": "bypassPermissions""#));

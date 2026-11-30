@@ -118,11 +118,12 @@ impl Agent {
                 // Package clones named in settings.json; the host pi keeps them current.
                 "git",
             ]),
-            // Credentials and the model catalog cache persist globally, and
-            // session history per repo. Kept to what pi is known to write;
-            // anything else shows up in the teardown report as a candidate.
+            // Credentials, the model catalog cache, and DotSlash downloads
+            // persist globally, and session history per repo. Kept to what
+            // pi is known to write; anything else shows up in the teardown
+            // report as a candidate.
             state: StatePolicy {
-                global: strings(&["auth.json", "models-store.json"]),
+                global: strings(&["auth.json", "models-store.json", DOTSLASH_CACHE]),
                 per_repo: strings(&["sessions/"]),
                 junk: Vec::new(),
             },
@@ -148,13 +149,18 @@ impl Agent {
                 "commands",
                 "hooks",
             ]),
-            // OAuth credentials, prompt history, and installed plugins persist
-            // globally. Transcripts persist per repo, like pi's sessions, and
-            // so does `~/.claude.json`: it carries user-scope `mcpServers`,
-            // which would otherwise let one repo's session launch commands
-            // in every other repo's.
+            // OAuth credentials, prompt history, installed plugins, and
+            // DotSlash downloads persist globally. Transcripts persist per
+            // repo, like pi's sessions, and so does `~/.claude.json`: it
+            // carries user-scope `mcpServers`, which would otherwise let one
+            // repo's session launch commands in every other repo's.
             state: StatePolicy {
-                global: strings(&[".credentials.json", "history.jsonl", "plugins/"]),
+                global: strings(&[
+                    ".credentials.json",
+                    "history.jsonl",
+                    "plugins/",
+                    DOTSLASH_CACHE,
+                ]),
                 per_repo: strings(&["projects/", "/root/.claude.json"]),
                 junk: strings(&["statsig/", "todos/", "shell-snapshots/", "debug/"]),
             },
@@ -1370,6 +1376,10 @@ const STAPLES: &[&str] = &["~/.config/git", "~/.config/jj"];
 
 /// Pi's agent dir inside the container.
 const PI_AGENT_DIR: &str = "/root/.pi/agent";
+
+/// DotSlash's download cache: global for every built-in agent, so they
+/// share one host copy at `agents/dotslash/`.
+const DOTSLASH_CACHE: &str = "/root/.cache/dotslash/";
 
 /// Mounts compiled into the binary: staples plus the host's agent config for
 /// the active agent.
