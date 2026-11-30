@@ -338,10 +338,16 @@ fn apple_mount_args(binds: &[config::ResolvedMount], volumes: &[Volume]) -> Resu
     Ok(args)
 }
 
+/// Memory for Apple's one-shot VMs. The machine's default is too small
+/// for nix builds: patchelf rewrites a large ELF in place (claude-code's
+/// binary is 385 MB) and gets OOM-killed under a 1 GiB cgroup.
+const APPLE_ONESHOT_MEMORY: &str = "4G";
+
 fn apple_oneshot_args(oneshot: &Oneshot) -> Result<Vec<String>> {
     let mut args: Vec<String> = ["run", "--rm", "--name", oneshot.name]
         .into_iter()
         .chain(["--entrypoint", oneshot.entrypoint])
+        .chain(["--memory", APPLE_ONESHOT_MEMORY])
         .map(str::to_string)
         .collect();
     args.extend(apple_mount_args(oneshot.binds, oneshot.volumes)?);
@@ -839,6 +845,8 @@ mod tests {
                 "ramekin-test-build",
                 "--entrypoint",
                 "sh",
+                "--memory",
+                "4G",
                 "-v",
                 "/host/repo:/workspace/x-1:ro",
                 "-v",

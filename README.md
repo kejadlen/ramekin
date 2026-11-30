@@ -98,7 +98,7 @@ It needs a harness flake at `~/.config/ramekin/flake.nix`; start from [`nix/harn
 
 The build phase is skipped when nothing it reads has changed: the harness dir, the repo's tracked `*.nix` files and `flake.lock`, and the agent. `ramekin config` says whether the next launch rebuilds, and `ramekin run --rebuild` forces it. `ramekin gc` frees space in the store volume, keeping each repo's current profile; it refuses while any session has the volume mounted.
 
-Under the Apple runtime each container is its own VM, and the store volume is a disk image each one mounts, so only one may write it at a time. Sessions share an up-to-date store read-only, but a launch that needs a rebuild, and `ramekin gc`, refuse while another session has the store, and no session starts while a build or gc is running.
+Under the Apple runtime each container is its own VM, and the store volume is a disk image each one mounts, so only one may write it at a time. Sessions share an up-to-date store read-only, but a launch that needs a rebuild, and `ramekin gc`, refuse while another session has the store, and no session starts while a build or gc is running. Build and gc containers run with 4 GiB of VM memory; the machine default (as low as 1 GiB) is too small for nix builds, where patchelf rewriting a large binary in place can be OOM-killed.
 
 Under `toolchain "nix"`, `.ramekin/Dockerfile` is ignored, and the agent can't install tools itself: missing project tools go in the repo's `flake.nix`, picked up on the next launch. See [docs/ideas/nix-redesign.md](docs/ideas/nix-redesign.md) for the design and its threat model.
 
