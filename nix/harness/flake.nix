@@ -11,19 +11,12 @@
     # (`--override-input project /workspace/<slug>`); a repo without a
     # flake keeps this empty one.
     project.url = "github:kejadlen/ramekin?dir=nix/empty-project";
-
-    # ranger isn't in nixpkgs (nixpkgs' `ranger` is the file manager).
-    ranger = {
-      url = "github:kejadlen/ranger";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
   outputs =
     {
       nixpkgs,
       project,
-      ranger,
       ...
     }:
     let
@@ -41,6 +34,22 @@
             config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "claude-code";
           };
 
+          # ranger isn't in nixpkgs (nixpkgs' `ranger` is the file manager).
+          # Its release's DotSlash file fetches the static binary on first
+          # use, so sessions that never run ranger never download it. Bump
+          # the tag and the hash together.
+          ranger =
+            let
+              tag = "v2026-11-30+5c759c6";
+              dotslashFile = pkgs.fetchurl {
+                url = "https://github.com/kejadlen/ranger/releases/download/${nixpkgs.lib.escapeURL tag}/ranger";
+                hash = "sha256-vQQwEP/GiYqko+4KHbZIA25KiyyuVLyR0DNt1z4HuMU=";
+              };
+            in
+            pkgs.writeShellScriptBin "ranger" ''
+              exec ${nixpkgs.lib.getExe pkgs.dotslash} ${dotslashFile} "$@"
+            '';
+
           # Every shell's tools, for each agent.
           tools = with pkgs; [
             # Version control.
@@ -56,7 +65,7 @@
             jq
             just
             nodejs
-            ranger.packages.${system}.default
+            ranger
             ripgrep
             zizmor
           ];
