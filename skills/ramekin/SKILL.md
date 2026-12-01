@@ -83,27 +83,28 @@ Anything else in that same scope block is lost too. Check for
 Only the workspace bind mount and the agent's own persistent state
 survive the session. Everything else is lost, so:
 
-- `apt-get install` does not persist — add permanent dependencies to a
-  custom `.ramekin/Dockerfile` instead.
+- `/nix` is mounted read-only, so `nix shell`, `nix profile install`,
+  and other store writes fail. There's no package manager to fall back on.
 - Toolchains installed at runtime (rustup, uv, …) need reinstalling
-  each session, or a Dockerfile entry. Check `~/.cargo/bin` and the
-  like before reinstalling — sometimes they survive within a host
-  session.
+  each session. Add them to the repo's `flake.nix` instead.
 
-## Customizing the image
+## Adding tools
 
-`.ramekin/Dockerfile` in the workspace extends the base image, which
-carries both agents plus Node.js, git, jj, ripgrep, fd, just, jq,
-difftastic, dotslash, and ranger. The workspace is the build context,
-so `COPY` works relative to the project root.
+Tools come from nix: the repo's own `flake.nix` (`devShells.default`)
+plus a harness flake the user maintains on the host, which adds the
+agents and staples (git, jj, ripgrep, fd, just, jq, difftastic,
+dotslash, ranger, Node.js). Add a missing project tool to the repo's
+`flake.nix`:
 
-```dockerfile
-FROM ramekin-agent
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    postgresql-client && rm -rf /var/lib/apt/lists/*
+```nix
+devShells.default = pkgs.mkShell {
+  packages = [ pkgs.postgresql ];
+};
 ```
 
-The image is rebuilt on every `ramekin run`.
+The next `ramekin run` rebuilds the environment. Only git-tracked files
+are seen, so `git add` a new `flake.nix`. A missing tool that isn't the
+project's belongs in the outbox, for the harness.
 
 ## Bind-mount gotchas
 

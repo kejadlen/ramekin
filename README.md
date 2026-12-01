@@ -8,18 +8,18 @@ Containerized harness for running coding agents: the [pi coding agent](https://g
 ramekin                # run the default profile (pi) against the current directory
 ramekin -p claude      # run Claude Code instead
 ramekin /some/path     # mount a specific workspace
-ramekin run --rebuild  # force a full image rebuild
+ramekin run --rebuild  # rebuild the nix environment from scratch
 ramekin -- --model X   # forward extra args to the agent
 ```
 
-Ramekin builds the agent's tools from nix flakes (or a container image, with `toolchain "dockerfile"`), starts a container with Docker (or [Apple containers](#runtime)), and attaches your terminal. Auth tokens and session history persist across runs.
+Ramekin builds the agent's tools from nix flakes, starts a container with Docker (or [Apple containers](#runtime)), and attaches your terminal. Auth tokens and session history persist across runs.
 
 ## How it works
 
 A Rust CLI drives the container runtime. On each run it:
 
 1. Resolves the active profile (which picks the agent) and merges config layers
-2. Builds the base image (`ramekin-agent`, carrying both agents), and a project-specific layer if one exists
+2. Builds the session's tools from nix flakes into a shared store volume (see [Tools](#tools)), skipping the build when nothing changed
 3. Renders the system prompt and creates fresh agent dirs (plus, under Docker, a compose config), all in a session-scoped cache directory
 4. Starts the agent container with the workspace mounted at `/workspace/<slug>` (where `<slug>` is `<dirname>-<hash>`, so cwd-keyed agent state never collides across repos)
 5. Attaches interactively, then tears down on exit — logging any state the agent wrote to its session-scoped dirs before discarding it, and keeping any config problem reports the agent left in its outbox
@@ -28,9 +28,9 @@ Concurrent sessions don't interfere: everything a run touches is either read-onl
 
 ### Subcommands
 
-`run` (default) starts a containerized agent session. Pass `--rebuild` to ignore Docker layer cache and pull fresh base images, `-p <profile>` to pick a profile for this run.
+`run` (default) starts a containerized agent session. Pass `--rebuild` to rebuild the bootstrap image and the nix environment, `-p <profile>` to pick a profile for this run.
 
-`config` prints the active profile, runtime, resolved paths, volume mounts, and Dockerfile status without starting (or mutating) anything — useful for debugging mount issues.
+`config` prints the active profile, runtime, resolved paths, volume mounts, and whether the nix environment is up to date, without starting (or mutating) anything — useful for debugging mount issues.
 
 `outbox` reviews config problems reported by agents — see [Outbox](#outbox).
 
@@ -80,11 +80,11 @@ Ramekin runs sessions under Docker by default. To use Apple's [`container`](http
 runtime "apple"
 ```
 
-The Apple runtime needs its system services running (`container system start`). Each session is a single foreground `container run`, with no compose. Mounts, env, masks, and custom Dockerfiles behave the same under both runtimes. Under Apple, a host path containing a colon can't be mounted, and ramekin reports an error instead of starting.
+The Apple runtime needs its system services running (`container system start`). Each session is a single foreground `container run`, with no compose. Mounts, env, masks, and the nix environment behave the same under both runtimes. Under Apple, a host path containing a colon can't be mounted, and ramekin reports an error instead of starting.
 
-### Toolchain
+### Tools
 
-The session's tools come from nix flakes by default. That needs a harness flake at `~/.config/ramekin/flake.nix`; start from [`nix/harness/flake.nix`](nix/harness/flake.nix), which builds one shell per agent over the repo's own `devShells.default`. Each launch then runs in two phases against a shared `ramekin-nix` store volume:
+The session's tools come from nix flakes. That needs a harness flake at `~/.config/ramekin/flake.nix`; start from [`nix/harness/flake.nix`](nix/harness/flake.nix), which builds one shell per agent over the repo's own `devShells.default`. Each launch then runs in two phases against a shared `ramekin-nix` store volume:
 
 1. **Build.** A short-lived container with the store writable and the workspace and harness read-only (no agent, no env, no agent state) builds the harness shell named after the session's agent (or `default`) into a per-repo profile. A repo with a `flake.nix` is swapped in for the harness's empty placeholder.
 2. **Run.** The agent's container mounts the store read-only and runs the agent inside that profile.
@@ -93,14 +93,7 @@ The build phase is skipped when nothing it reads has changed: the harness dir, t
 
 Under the Apple runtime each container is its own VM, and the store volume is a disk image each one mounts, so only one may write it at a time. Sessions share an up-to-date store read-only, but a launch that needs a rebuild, and `ramekin gc`, refuse while another session has the store, and no session starts while a build or gc is running. Build and gc containers run with 4 GiB of VM memory; the machine default (as low as 1 GiB) is too small for nix builds, where patchelf rewriting a large binary in place can be OOM-killed.
 
-Under nix, `.ramekin/Dockerfile` is ignored (with a warning), and the agent can't install tools itself: missing project tools go in the repo's `flake.nix`, picked up on the next launch. See [docs/ideas/nix-redesign.md](docs/ideas/nix-redesign.md) for the design.
-
-`toolchain "dockerfile"` takes the tools from the base image's Dockerfile instead, plus a repo's `.ramekin/Dockerfile`. It layers like `runtime`, so set it in `~/.config/ramekin/config.kdl` for every repo, or in a repo's `.ramekin/config.kdl` for one that isn't on nix yet:
-
-```kdl
-// .ramekin/config.kdl
-toolchain "dockerfile"
-```
+The agent can't install tools itself: missing project tools go in the repo's `flake.nix`, picked up on the next launch. A leftover `.ramekin/Dockerfile` is ignored with a warning. See [docs/ideas/nix-redesign.md](docs/ideas/nix-redesign.md) for the design.
 
 ### Agent config
 
@@ -255,20 +248,9 @@ Fixing the config is up to you on the host, for example by handing a report to a
 
 A built-in system prompt (`ramekin-prompt.md`) is rendered per session, mounted read-only at `/root/.ramekin/ramekin-prompt.md`, and passed to the agent (`--append-system-prompt` for pi, `--append-system-prompt-file` for Claude). It tells the agent about the container environment — the workspace mount, ephemeral filesystem, read-only config, the outbox, and networking. `AGENTS.md`/`CLAUDE.md` remain fully available for user customization.
 
-For Claude, ramekin turns on yolo mode: each Claude session mounts managed settings read-only at `/etc/claude-code/managed-settings.json`, setting `permissions.defaultMode = bypassPermissions`, and the base image sets `IS_SANDBOX=1` to acknowledge the container as the sandbox.
+For Claude, ramekin turns on yolo mode: each Claude session mounts managed settings read-only at `/etc/claude-code/managed-settings.json`, setting `permissions.defaultMode = bypassPermissions`, and the bootstrap image sets `IS_SANDBOX=1` to acknowledge the container as the sandbox.
 
-The base image also sets `RAMEKIN=1`, so host config mounted into the container, such as a pi extension or a Claude hook, can check for it to detect a ramekin session under any runtime.
-
-### Custom Dockerfile
-
-Place a `Dockerfile` at `.ramekin/Dockerfile` in your workspace to extend the base agent image. Use `FROM ramekin-agent` to layer on top — the base image carries both agents (the compose config picks the entrypoint per session) plus Node.js, git, jj, ripgrep, fd, just, jq, difftastic, dotslash, and ranger.
-
-The workspace is used as the build context, so `COPY` instructions work relative to the project root.
-
-```dockerfile
-FROM ramekin-agent
-RUN apt-get update && apt-get install -y ruby && rm -rf /var/lib/apt/lists/*
-```
+The bootstrap image also sets `RAMEKIN=1`, so host config mounted into the container, such as a pi extension or a Claude hook, can check for it to detect a ramekin session under any runtime.
 
 ## Development
 

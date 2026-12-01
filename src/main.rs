@@ -13,7 +13,6 @@ use miette::{Context, IntoDiagnostic, Result, bail, miette};
 use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
-const DOCKERFILE: &str = include_str!("../assets/Dockerfile");
 const RAMEKIN_PROMPT: &str = include_str!("../assets/ramekin-prompt.md");
 const NIX_DOCKERFILE: &str = include_str!("../assets/Dockerfile.nix");
 const NIX_BUILD_SCRIPT: &str = include_str!("../assets/nix-build.sh");
@@ -33,21 +32,7 @@ const NIX_PROFILES: &str = "/nix/var/ramekin";
 /// Where the host's harness flake dir mounts in the build phase.
 const HARNESS_TARGET: &str = "/root/.config/ramekin";
 
-/// The prompt's note on adding tools, per toolchain.
-const PROMPT_TOOLS_DOCKERFILE: &str = "System packages installed with `apt-get` do not persist \
-    across sessions — use a custom `.ramekin/Dockerfile` to add permanent dependencies.";
-const PROMPT_TOOLS_NIX: &str = "Tools come from nix: the project's own `flake.nix` \
-    (`devShells.default`) plus a harness the user maintains on the host. `/nix` is read-only, \
-    so `nix shell`, `nix profile install`, and other store writes fail. Add a missing project \
-    tool to the repo's `flake.nix`; it's picked up on the next launch. A problem with a tool \
-    the project's flake doesn't provide belongs in the outbox.";
-
 const VERSION: &str = env!("RAMEKIN_VERSION");
-
-/// Tag of the base image. One image carries both agents — the generated
-/// compose config picks the entrypoint per session — so concurrent sessions
-/// of different agents build the same idempotent tag.
-const BASE_IMAGE: &str = "ramekin-agent";
 
 /// Container path of the rendered per-session system prompt.
 const PROMPT_TARGET: &str = "/root/.ramekin/ramekin-prompt.md";
@@ -75,15 +60,15 @@ struct Cli {
 enum Cmd {
     /// Start a containerized agent session
     Run {
-        /// Force a full image rebuild (ignores Docker layer cache), and under
-        /// `toolchain "nix"` rebuild the dev profile too
+        /// Rebuild the bootstrap image (ignoring the layer cache) and the dev
+        /// profile
         #[arg(long)]
         rebuild: bool,
     },
     /// Show resolved paths and mount configuration
     Config,
     /// Collect garbage in the nix store volume, keeping each repo's current
-    /// dev profile (`toolchain "nix"`)
+    /// dev profile
     Gc,
     /// Review config problems reported by agents
     Outbox {
@@ -466,7 +451,6 @@ struct Ramekin {
     xdg: xdg::BaseDirectories,
     data_home: PathBuf,
     cache_dir: PathBuf,
-    custom_dockerfile: Option<PathBuf>,
     config: config::ScopedConfig,
     agent_state: AgentState,
 }
@@ -494,11 +478,6 @@ impl Ramekin {
         let repo_slug = repo_slug(&workspace);
         let workspace_target = format!("/workspace/{repo_slug}");
 
-        let custom_dockerfile_path = workspace.join(".ramekin/Dockerfile");
-        let custom_dockerfile = custom_dockerfile_path
-            .is_file()
-            .then_some(custom_dockerfile_path);
-
         let config = config::ScopedConfig::load(&workspace, &workspace_target, cli_profile)
             .wrap_err("failed to load ramekin configuration")?;
 
@@ -511,7 +490,6 @@ impl Ramekin {
             xdg,
             data_home,
             cache_dir,
-            custom_dockerfile,
             config,
             agent_state,
         })
@@ -668,14 +646,8 @@ impl Ramekin {
         );
 
         println!();
-        println!("Toolchain");
-        println!(
-            "  {} (selected by {})",
-            self.config.toolchain.value, self.config.toolchain.scope
-        );
-        if self.config.toolchain.value == runtime::Toolchain::Nix {
-            self.print_nix_status();
-        }
+        println!("Nix");
+        self.print_nix_status();
 
         println!();
         println!("Ramekin directories");
@@ -775,71 +747,7 @@ impl Ramekin {
             }
         }
 
-        println!();
-        println!("Dockerfile");
-        match &self.custom_dockerfile {
-            Some(path) => println!("  ✓ {} (FROM {BASE_IMAGE})", path.display()),
-            None => {
-                println!("  embedded ({BASE_IMAGE})");
-                println!(
-                    "  ✗ {} (not found)",
-                    self.workspace.join(".ramekin/Dockerfile").display()
-                );
-            }
-        }
-
         Ok(())
-    }
-
-    /// Build the base image, and the project image over it when the repo
-    /// has a `.ramekin/Dockerfile`, returning the tag to run.
-    fn build_dockerfile_image(&self, rebuild: bool) -> Result<String> {
-        let runtime = self.config.runtime.value;
-        // Write the embedded Dockerfile to the cache directory
-        let base_dockerfile = self.cache_dir.join("Dockerfile");
-        fs_err::write(&base_dockerfile, DOCKERFILE).into_diagnostic()?;
-
-        // The base image fetches release metadata from the GitHub API at
-        // build time. Pass a host token so the build doesn't get rate-limited.
-        let gh_token = host_github_token();
-        if gh_token.is_some() {
-            info!("authenticated GitHub API for image build");
-        }
-
-        if rebuild {
-            info!("rebuilding base image (no cache)");
-        } else {
-            info!("building base image");
-        }
-        runtime.build(&runtime::Build {
-            tag: BASE_IMAGE,
-            dockerfile: &base_dockerfile,
-            context: &self.cache_dir,
-            no_cache: rebuild,
-            pull: rebuild,
-            github_token: gh_token.as_deref(),
-        })?;
-
-        // Rebuilt every run rather than only when missing, so a changed
-        // Dockerfile never serves a stale layer; layer caching keeps it cheap.
-        let image = match &self.custom_dockerfile {
-            Some(custom) => {
-                info!("building project image from .ramekin/Dockerfile");
-                let image = project_image_name(&self.repo_slug);
-                runtime.build(&runtime::Build {
-                    tag: &image,
-                    dockerfile: custom,
-                    context: &self.workspace,
-                    no_cache: rebuild,
-                    pull: false,
-                    github_token: None,
-                })?;
-                image
-            }
-            None => BASE_IMAGE.to_string(),
-        };
-
-        Ok(image)
     }
 
     /// The nix build phase: build the bootstrap image, then realize the
@@ -854,17 +762,15 @@ impl Ramekin {
             .ok_or_else(|| miette!("could not determine XDG config home"))?;
         if !harness.join("flake.nix").is_file() {
             bail!(
-                "toolchain \"nix\" (the default) needs a harness flake at {}; \
-                 start from nix/harness/flake.nix in the ramekin repo, or set \
-                 toolchain \"dockerfile\" in config.kdl to use the base image",
+                "ramekin needs a harness flake at {}; start from \
+                 nix/harness/flake.nix in the ramekin repo",
                 harness.join("flake.nix").display()
             );
         }
-        if self.custom_dockerfile.is_some() {
+        if self.workspace.join(".ramekin/Dockerfile").is_file() {
             warn!(
-                "ignoring .ramekin/Dockerfile: toolchain \"nix\" takes tools from flakes; \
-                 move them to the repo's flake.nix, or set toolchain \"dockerfile\" in \
-                 .ramekin/config.kdl"
+                "ignoring .ramekin/Dockerfile: tools come from flakes, so move them to \
+                 the repo's flake.nix"
             );
         }
 
@@ -1016,7 +922,6 @@ impl Ramekin {
             context: &self.cache_dir,
             no_cache: rebuild,
             pull: rebuild,
-            github_token: None,
         })
     }
 
@@ -1076,14 +981,7 @@ impl Ramekin {
 
         let runtime = self.config.runtime.value;
         let session_id = session_id();
-        let nix = match self.config.toolchain.value {
-            runtime::Toolchain::Dockerfile => None,
-            runtime::Toolchain::Nix => Some(self.build_nix_env(rebuild, &session_id)?),
-        };
-        let image = match &nix {
-            Some(_) => NIX_IMAGE.to_string(),
-            None => self.build_dockerfile_image(rebuild)?,
-        };
+        let profile = self.build_nix_env(rebuild, &session_id)?;
 
         // Session-scoped: runtime files, rendered prompt, and fresh agent
         // dirs, all under a random session id so concurrent runs don't
@@ -1095,13 +993,7 @@ impl Ramekin {
             .wrap_err("failed to create session directory")?;
         self.agent_state.prepare_session(&session_dir)?;
 
-        let tools = match self.config.toolchain.value {
-            runtime::Toolchain::Dockerfile => PROMPT_TOOLS_DOCKERFILE,
-            runtime::Toolchain::Nix => PROMPT_TOOLS_NIX,
-        };
-        let prompt = RAMEKIN_PROMPT
-            .replace("{{WORKSPACE_PATH}}", &self.workspace_target)
-            .replace("{{TOOLS}}", tools);
+        let prompt = RAMEKIN_PROMPT.replace("{{WORKSPACE_PATH}}", &self.workspace_target);
         fs_err::write(session_dir.join("ramekin-prompt.md"), prompt).into_diagnostic()?;
 
         let outbox_dir =
@@ -1150,36 +1042,29 @@ impl Ramekin {
                 writable: m.writable,
             })
             .collect();
-        let mut command = agent_command(agent, &self.config.profile.args, agent_args);
-        let mut entrypoint = agent.command.as_str();
+        // Enter the built profile, then run the agent inside it.
+        let command: Vec<String> = ["develop", &profile, "-c", &agent.command]
+            .into_iter()
+            .map(str::to_string)
+            .chain(agent_command(agent, &self.config.profile.args, agent_args))
+            .collect();
+        let volumes = [runtime::Volume {
+            name: NIX_VOLUME,
+            target: "/nix",
+            read_only: true,
+        }];
+        let nix_env = nix_session_env(&profile);
         let mut env = self.config.merged_env();
-        let mut volumes = Vec::new();
-        let nix_env;
-        if let Some(profile) = &nix {
-            // Enter the built profile, then run the agent inside it.
-            command = ["develop", profile, "-c", &agent.command]
-                .into_iter()
-                .map(str::to_string)
-                .chain(command)
-                .collect();
-            entrypoint = "nix";
-            volumes.push(runtime::Volume {
-                name: NIX_VOLUME,
-                target: "/nix",
-                read_only: true,
-            });
-            nix_env = nix_session_env(profile);
-            env.extend(nix_env.iter().map(|var| config::ScopedValue {
-                scope: config::Scope::Binary,
-                value: var,
-            }));
-        }
+        env.extend(nix_env.iter().map(|var| config::ScopedValue {
+            scope: config::Scope::Binary,
+            value: var,
+        }));
         let status = runtime.run(&runtime::Session {
             name: &format!("ramekin-{session_id}"),
             dir: &session_dir,
-            image: &image,
+            image: NIX_IMAGE,
             working_dir: &self.workspace_target,
-            entrypoint,
+            entrypoint: "nix",
             command: &command,
             binds: &binds,
             masks: &masks,
@@ -1264,26 +1149,6 @@ fn discarded_writes(agent_dir: &Path, mountpoints: &BTreeSet<PathBuf>) -> Result
     walk(agent_dir, agent_dir, mountpoints, &mut found)?;
     found.sort();
     Ok(found)
-}
-
-/// Look up a GitHub token from the host environment for build-time API calls.
-///
-/// Tries env vars first, then falls back to `gh auth token`. Returns `None`
-/// if no token is available; the build degrades to anonymous API access.
-fn host_github_token() -> Option<String> {
-    for var in ["RAMEKIN_GH_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
-        if let Ok(v) = std::env::var(var)
-            && !v.is_empty()
-        {
-            return Some(v);
-        }
-    }
-    let output = Command::new("gh").args(["auth", "token"]).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let token = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    (!token.is_empty()).then_some(token)
 }
 
 /// Generate a random session ID for scoping the compose project and cache dir.
@@ -1381,15 +1246,6 @@ fn repo_slug(workspace: &Path) -> String {
         .unwrap_or_else(|| "root".into());
     let hash = fnv1a_64(workspace.as_os_str().as_encoded_bytes());
     format!("{name}-{hash:08x}")
-}
-
-/// Docker image tag for a workspace's project image, built from its
-/// `.ramekin/Dockerfile`. Kept distinct from the base tag so `docker compose
-/// up` builds the project layer instead of reusing the base image that
-/// shares the tag. Lowercased because Docker repository names must be
-/// lowercase.
-fn project_image_name(repo_slug: &str) -> String {
-    format!("ramekin-{repo_slug}").to_lowercase()
 }
 
 // ---------------------------------------------------------------------------
@@ -1652,16 +1508,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn project_image_name_is_repo_specific_and_distinct_from_base() {
-        let name = project_image_name("lit-rs-deadbeef");
-        // Building under the base tag would overwrite the base the project
-        // Dockerfile builds `FROM`.
-        assert_ne!(name, BASE_IMAGE);
-        // Docker repository names must be lowercase.
-        assert_eq!(name, name.to_lowercase(), "got: {name}");
-    }
-
-    #[test]
     fn agent_command_places_profile_args_before_cli_args() {
         let profile_args = vec!["--provider".to_string(), "amazon-bedrock".to_string()];
         let cli_args = vec!["--model".to_string(), "override".to_string()];
@@ -1734,7 +1580,7 @@ mod tests {
         assert_ne!(edited, base);
 
         // So does any file in the harness dir.
-        fs_err::write(harness.path().join("config.kdl"), "toolchain \"nix\"").unwrap();
+        fs_err::write(harness.path().join("config.kdl"), "runtime \"apple\"").unwrap();
         assert_ne!(stamp(), edited);
     }
 
