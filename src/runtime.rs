@@ -39,54 +39,14 @@ impl std::str::FromStr for Runtime {
     }
 }
 
-/// Where a session's tools come from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Toolchain {
-    /// The base image's Dockerfile, plus an optional `.ramekin/Dockerfile`.
-    Dockerfile,
-    /// The default: a bootstrap image with a static nix, the host's harness
-    /// flake, and the repo's own flake, built into a shared store volume.
-    Nix,
-}
-
-impl fmt::Display for Toolchain {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                Self::Dockerfile => "dockerfile",
-                Self::Nix => "nix",
-            }
-        )
-    }
-}
-
-impl std::str::FromStr for Toolchain {
-    type Err = miette::Report;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "dockerfile" => Ok(Self::Dockerfile),
-            "nix" => Ok(Self::Nix),
-            other => {
-                bail!("unknown toolchain `{other}` (expected `dockerfile` or `nix`)");
-            }
-        }
-    }
-}
-
 /// An image to build.
 pub struct Build<'a> {
     pub tag: &'a str,
     pub dockerfile: &'a Path,
     pub context: &'a Path,
     pub no_cache: bool,
-    /// Pull a fresh base image. Never set for a project image: its base,
-    /// `ramekin-agent`, exists only locally.
+    /// Pull a fresh base image.
     pub pull: bool,
-    /// Host token exposed to the build as the `github-token` secret.
-    pub github_token: Option<&'a str>,
 }
 
 /// A target hidden from the agent. Kept apart from binds because runtimes
@@ -148,10 +108,6 @@ impl Runtime {
         let mut cmd = Command::new(self.program());
         cmd.args(["build", "-t", build.tag, "-f"])
             .arg(build.dockerfile);
-        if let Some(token) = build.github_token {
-            cmd.env("RAMEKIN_GH_TOKEN", token)
-                .args(["--secret", "id=github-token,env=RAMEKIN_GH_TOKEN"]);
-        }
         if build.no_cache {
             cmd.arg("--no-cache");
         }
@@ -633,7 +589,7 @@ mod tests {
         Session {
             name: "ramekin-test",
             dir: Path::new("/session"),
-            image: "ramekin-agent",
+            image: "ramekin-nix",
             working_dir: "/workspace/x-1",
             entrypoint: "pi",
             command: &[],
@@ -928,17 +884,6 @@ mod tests {
     }
 
     #[test]
-    fn toolchain_names_round_trip() {
-        for toolchain in [Toolchain::Dockerfile, Toolchain::Nix] {
-            assert_eq!(
-                toolchain.to_string().parse::<Toolchain>().unwrap(),
-                toolchain
-            );
-        }
-        assert!("apt".parse::<Toolchain>().is_err());
-    }
-
-    #[test]
     fn runtime_names_round_trip() {
         for runtime in [Runtime::Docker, Runtime::Apple] {
             assert_eq!(runtime.name().parse::<Runtime>().unwrap(), runtime);
@@ -1006,7 +951,7 @@ mod tests {
                 "FOO=bar",
                 "-e",
                 "GITHUB_TOKEN",
-                "ramekin-agent",
+                "ramekin-nix",
                 "--append-system-prompt",
                 "/p.md",
             ]

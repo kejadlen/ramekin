@@ -1,9 +1,9 @@
 # Nix redesign
 
-Status: in progress (2026-11). Steps 1 to 4 of the sequencing are done:
-the harness flake template is at `nix/harness/`, the placeholder project at
-`nix/empty-project/`, and `toolchain "nix"` is the default, running the
-two-phase session under Docker and Apple. See "What step 2 found" below. Assumes every repo
+Status: done (2026-12), apart from N1's build users. The harness flake
+template is at `nix/harness/`, the placeholder project at
+`nix/empty-project/`, and nix is the only toolchain, running the two-phase
+session under Docker and Apple. See "What step 2 found" below. Assumes every repo
 ramekin runs against carries a `flake.nix`, and that jj repos are colocated
 (so nix sees a `.git`).
 
@@ -351,7 +351,8 @@ that masks don't cover tracked files once a flake is evaluated.
    its root flake's `devShells.default`; its `.ramekin/Dockerfile` is
    ignored until step 5 deletes it.)*
 5. Delete the Dockerfile path. Ramekin's own `.ramekin/Dockerfile` (rustup)
-   is replaced by a `devShells.default` in this repo's flake.
+   is replaced by a `devShells.default` in this repo's flake. *(Done. The
+   `toolchain` node is gone, and naming it is an error.)*
 
 ## What step 2 found
 

@@ -8,7 +8,7 @@ The project workspace is bind-mounted at `{{WORKSPACE_PATH}}` (the container sta
 
 ## Filesystem
 
-The container filesystem is ephemeral. Any files written outside `{{WORKSPACE_PATH}}` will be lost when the session ends. {{TOOLS}}
+The container filesystem is ephemeral. Any files written outside `{{WORKSPACE_PATH}}` will be lost when the session ends. Tools come from nix: the project's own `flake.nix` (`devShells.default`) plus a harness the user maintains on the host. `/nix` is read-only, so `nix shell`, `nix profile install`, and other store writes fail. Add a missing project tool to the repo's `flake.nix`; it's picked up on the next launch. A problem with a tool the project's flake doesn't provide belongs in the outbox.
 
 ## Reporting configuration problems
 
