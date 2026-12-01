@@ -2,9 +2,9 @@
 
 Ramekin runs coding agents with every permission prompt turned off: ramekin mounts managed settings that set Claude's `permissions.defaultMode` to `bypassPermissions`, and pi has no prompts to begin with. The container and its mounts are therefore the only thing standing between the agent and the host. This document describes what that boundary protects, who attacks it, where it holds, and where it doesn't.
 
-It was last checked against the code when `toolchain "nix"` became the default, on top of revision `06d19f3` (nix: run `toolchain "nix"` under the Apple runtime). Revisit it whenever a change touches mounts, config layers, image builds, the nix build phase or store volume, persistence, or networking.
+It was last checked against the code when nix became the only toolchain, on top of revision `3f1e112` (Make `toolchain "nix"` the default). Revisit it whenever a change touches mounts, config layers, the bootstrap image, the nix build phase or store volume, persistence, or networking.
 
-Two toolchains exist. Under `toolchain "nix"`, the default, each launch first runs a build phase: a short-lived container with the shared `ramekin-nix` store volume writable and the workspace and harness flake read-only, which builds the harness shell over the repo's own `flake.nix`. The agent's container then mounts the store read-only. Under `toolchain "dockerfile"`, the CLI builds the base image and an optional `.ramekin/Dockerfile` instead. Where a risk differs between them, it says so.
+Each launch first runs a build phase: a short-lived container with the shared `ramekin-nix` store volume writable and the workspace and harness flake read-only, which builds the harness shell over the repo's own `flake.nix`. The agent's container then mounts the store read-only.
 
 Out of scope: what model providers do with prompts, multi-user hosts, and network attackers between the host and the internet (TLS is assumed to hold).
 
@@ -32,12 +32,12 @@ Every status below depends on these. If one breaks, re-read the risks that cite 
 
 - The **hijacked agent**: the agent under an attacker's prompt injection (A6). This is the primary attacker, and it already has a shell inside the container.
 - The **repo author**: whoever wrote a repo you run ramekin in, including one you cloned only to inspect. A repo's `flake.nix` is code the build phase runs.
-- The **upstream supplier**: nixpkgs and its binary cache, the flake inputs a harness or project pins, and, under `toolchain "dockerfile"`, npm, GitHub release assets, and the maintainers behind the tools baked into the base image.
+- The **upstream supplier**: nixpkgs and its binary cache, the flake inputs a harness or project pins, and Hydra, which serves the static nix in the bootstrap image.
 - The **host user**: the protected party. They run ramekin, review its outbox, and work in the same repos with host tools.
 
 ## How the pieces connect
 
-The host user runs the `ramekin` CLI, which reads config from three places: the binary, the user's `~/.config/ramekin/`, and the workspace's `.ramekin/`. The CLI runs the nix build phase (or builds images), then starts one container per session. The container sees the workspace read-write, host agent config read-only, agent state read-write, and the outbox read-write, and it has unrestricted network access.
+The host user runs the `ramekin` CLI, which reads config from three places: the binary, the user's `~/.config/ramekin/`, and the workspace's `.ramekin/`. The CLI runs the nix build phase, then starts one container per session. The container sees the workspace read-write, host agent config read-only, agent state read-write, and the outbox read-write, and it has unrestricted network access.
 
 The edges that matter most are the loops back to the host. The agent writes to the workspace, and the host later reads that workspace in two ways: ramekin reads `.ramekin/`, and the build phase evaluates `flake.nix`, on the next run, and host tools such as git, jj, direnv, and a host-side agent run config from it. The outbox is a second loop, ending at the host user and whatever agent they hand reports to.
 
@@ -100,10 +100,10 @@ The following table summarizes each risk and its status. Statuses mean:
 | R5 | One repo's Claude session contaminates every other repo's | Addressable |
 | R6 | Outbox reports carry attacks to the host | Addressable |
 | R7 | Root-owned setuid files escape onto Linux hosts | Addressable |
-| R8 | Masks don't hold against the project layer or image builds | Addressable |
-| R9 | A compromised upstream release lands in the base image | Open |
+| R8 | Masks don't hold against the project layer | Addressable |
+| R9 | A compromised upstream release lands in the session's tools | Open |
 | R10 | The agent escapes the container | Mitigated |
-| R11 | The host GitHub token leaks from an image build | Mitigated |
+| R11 | A host GitHub token leaks from a build | Prevented by design |
 | R12 | The agent tampers with host agent config, its tools, or outbox metadata | Prevented by design |
 | R13 | A project flake poisons the shared store | Addressable |
 | R14 | Tracked files leak into the shared, readable store | Addressable |
@@ -116,7 +116,7 @@ Mitigation would be a trust gate like direnv's `allow`: record a hash of each ap
 
 ### R2: The agent rewrites the project config or flake for its next session
 
-The workspace is writable, `.ramekin/` lives in it, and ramekin reads `.ramekin/config.kdl` (and, under `toolchain "dockerfile"`, `.ramekin/Dockerfile`) from the host on every run. A hijacked agent can add `mounts { "~" writable=#true }` and wait: the next session, in any agent, starts with the home directory mounted. This turns a contained compromise into a host compromise one restart later, and the host user never sees a prompt.
+The workspace is writable, `.ramekin/` lives in it, and ramekin reads `.ramekin/config.kdl` from the host on every run. A hijacked agent can add `mounts { "~" writable=#true }` and wait: the next session, in any agent, starts with the home directory mounted. This turns a contained compromise into a host compromise one restart later, and the host user never sees a prompt.
 
 A read-only bind of `<workspace>/.ramekin` over itself closes the loop cheaply. The R1 trust gate also catches it, because the rewritten file no longer matches its approved hash.
 
@@ -156,25 +156,23 @@ The agent runs as root. Under rootful Docker on Linux, files it creates in the w
 
 Running the container as the host user's UID (compose's `user:`), rootless Docker, or user-namespace remapping would close it. The nix store volume isn't host filesystem, and nix strips setuid bits from store paths anyway.
 
-### R8: Masks don't hold against the project layer or image builds
+### R8: Masks don't hold against the project layer
 
-A `/dev/null` mask in the user layer hides a path such as `.envrc` from the agent, but nothing makes that mask stick. The project layer can mount the path back, which the README documents as a feature, so masks only hold as long as R1 and R2 do. Separately, under `toolchain "dockerfile"`, a project image builds with the whole workspace as its context, and masks don't apply to build contexts. A `.ramekin/Dockerfile` can `COPY .envrc` into the image, written by either the repo author or a hijacked agent through R2. Under nix, the build phase's flake evaluation is the equivalent, and R14 covers it.
+A `/dev/null` mask in the user layer hides a path such as `.envrc` from the agent, but nothing makes that mask stick. The project layer can mount the path back, which the README documents as a feature, so masks only hold as long as R1 and R2 do. Separately, the build phase's flake evaluation copies tracked files past the masks, which R14 covers.
 
-Either masks become a security control, which means user-layer masks that can't be overridden and that also apply to the build context through a generated `.dockerignore`, or the README should state that they are a convenience.
+Either masks become a security control, which means user-layer masks that can't be overridden and that R14's fix also honors, or the README should state that they are a convenience.
 
 ### R9: A compromised upstream release lands in the session's tools
 
-Under nix, every input is pinned by hash in a `flake.lock`, and substituted paths carry cache.nixos.org signatures (the image's `accept-flake-config = false` keeps a flake from adding its own substituter and key). A compromised release has to land in nixpkgs or a pinned input, then survive a lock bump. Trust shifts to nixpkgs maintainers, the cache.nixos.org key, and whoever bumps the harness's and project's locks. The bootstrap image also downloads a static nix from Hydra's latest master build, unchecked.
-
-Under `toolchain "dockerfile"`, the base image downloads `difftastic`, `dotslash`, `ranger`, `zizmor`, and `jj` at their latest release with no checksum or signature check. It installs pi and Claude Code from npm without pinning versions, and builds git from the newest tag. A compromised release reaches every image built after it, and that tool then runs with the agent's access, credentials included (R4). Tracking upstream is deliberate under both toolchains. Status: Open.
+Every input is pinned by hash in a `flake.lock`, and substituted paths carry cache.nixos.org signatures (the image's `accept-flake-config = false` keeps a flake from adding its own substituter and key). A compromised release has to land in nixpkgs or a pinned input, then survive a lock bump. Trust shifts to nixpkgs maintainers, the cache.nixos.org key, and whoever bumps the harness's and project's locks. The bootstrap image also downloads a static nix from Hydra's latest master build, unchecked. A compromised tool runs with the agent's access, credentials included (R4). Tracking upstream through lock bumps is deliberate. Status: Open.
 
 ### R10: The agent escapes the container
 
 The agent runs as root, but with Docker's default capabilities and seccomp profile, no Docker socket mounted by session assembly, and no privileged flags. Under Docker Desktop and Apple's runtime, an escape lands in a VM and still has to cross into macOS; on Linux, Docker shares the host kernel, so an escape reaches the host directly. Mitigated, resting on A3. The nix build container gets the same isolation, with no added capabilities: nix's build sandbox would need user namespaces, and R13's build users are the substitute rather than granting them. A project or user config that mounts the Docker socket gives this away, and R1 makes that possible for a repo author.
 
-### R11: The host GitHub token leaks from an image build
+### R11: A host GitHub token leaks from a build
 
-Only `toolchain "dockerfile"` builds forward a token; the nix build phase gets none, and if flake fetches hit GitHub rate limits, an `access-tokens` entry belongs in the build phase only, never the agent's container. Base image builds forward a host GitHub token (`RAMEKIN_GH_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`) as a BuildKit secret, mounted only in the two `RUN` steps that query release metadata. Secrets don't persist into image layers, and project image builds get no token at all (`github_token: None` in `src/main.rs`). Nothing those steps download gets executed while the secret is mounted: the API response only fills a quoted URL, and the tarballs are extracted, not run. Mitigated, resting on BuildKit's secret handling. The `gh auth token` fallback is also broader than needed: rate-limited metadata reads don't need a token with the user's full scopes.
+No build gets a host token: the bootstrap image build and the nix build phase run without one. (Image builds used to forward one for release-metadata lookups; that went with the base image.) If flake fetches hit GitHub rate limits, an `access-tokens` entry belongs in the build phase only, never the agent's container, and should be scoped to public reads.
 
 ### R12: The agent tampers with host agent config, its tools, or outbox metadata
 
