@@ -93,7 +93,7 @@ The following table summarizes each risk and its status. Statuses mean:
 
 | ID | Risk | Status |
 |---|---|---|
-| R1 | A repo's project config grants itself host access | Addressable |
+| R1 | A repo's project config or flake runs with the host user's trust | Addressable |
 | R2 | The agent rewrites the project config or flake for its next session | Addressable |
 | R3 | The agent plants config that host tools execute | Open |
 | R4 | The agent exfiltrates credentials over the network | Addressable |
@@ -108,11 +108,13 @@ The following table summarizes each risk and its status. Statuses mean:
 | R13 | A project flake poisons the shared store | Addressable |
 | R14 | Tracked files leak into the shared, readable store | Addressable |
 
-### R1: A repo's project config grants itself host access
+### R1: A repo's project config or flake runs with the host user's trust
 
 `.ramekin/config.kdl` is the highest-precedence config layer, and the code applies no restrictions to it. A repo author can commit one that mounts any host path, writable, by absolute path or by a relative path that climbs out of the workspace (`../../.ssh`). It can also pass through any host env var, select any profile, mount the Docker socket, and unmask paths the user layer hid. Running `ramekin` in a repo therefore trusts the repo author with the host user's home directory. Combined with R4, that's full credential theft from one `ramekin` invocation in a cloned repo.
 
-Mitigation would be a trust gate like direnv's `allow`: record a hash of each approved project config under `$XDG_DATA_HOME/ramekin/` and refuse to run when the file is new or changed. A narrower option is to limit the project layer to workspace-relative mounts and literal env values.
+The repo's `flake.nix` is the second half of this. The first launch in a cloned repo with a flake runs the author's derivations in the build phase, and until R13's build users exist they run as root against the store every repo shares. So running `ramekin` in a repo trusts its author twice: with the host home directory through the config, and with every later session's tools through the flake.
+
+Mitigation would be a trust gate like direnv's `allow`: record a hash of each approved `.ramekin/config.kdl`, `flake.nix`, and `flake.lock` under `$XDG_DATA_HOME/ramekin/`, and refuse to run when any is new or changed. A narrower option for the config is to limit the project layer to workspace-relative mounts and literal env values; it does nothing for the flake.
 
 ### R2: The agent rewrites the project config or flake for its next session
 
@@ -164,7 +166,7 @@ Either masks become a security control, which means user-layer masks that can't 
 
 ### R9: A compromised upstream release lands in the session's tools
 
-Every input is pinned by hash in a `flake.lock`, and substituted paths carry cache.nixos.org signatures (the image's `accept-flake-config = false` keeps a flake from adding its own substituter and key). A compromised release has to land in nixpkgs or a pinned input, then survive a lock bump. Trust shifts to nixpkgs maintainers, the cache.nixos.org key, and whoever bumps the harness's and project's locks. The bootstrap image also downloads a static nix from Hydra's latest master build, unchecked. A compromised tool runs with the agent's access, credentials included (R4). Tracking upstream through lock bumps is deliberate. Status: Open.
+Every input is pinned by hash in a `flake.lock`, and substituted paths carry cache.nixos.org signatures (the image's `accept-flake-config = false` keeps a flake from adding its own substituter and key). A compromised release has to land in nixpkgs or a pinned input, then survive a lock bump. Trust shifts to nixpkgs maintainers, the cache.nixos.org key, and whoever bumps the harness's and project's locks. The bootstrap image also downloads a static nix from Hydra's latest master build with no checksum, so it tracks whatever Hydra serves. Pinning a version and its sha256 in `assets/Dockerfile.nix`, bumped by Renovate, would bring it under the same review as the locks. A compromised tool runs with the agent's access, credentials included (R4). Tracking upstream through lock bumps is deliberate. Status: Open.
 
 ### R10: The agent escapes the container
 
@@ -180,13 +182,24 @@ Host agent config mounts read-only (A4), session mounts (workspace, agent state,
 
 ### R13: A project flake poisons the shared store
 
-The build phase evaluates the project flake and realizes its devShell with `/nix` writable. Any derivation that builds rather than substitutes runs its builder there. Nix's build sandbox needs user namespaces, which Docker's default seccomp profile blocks, so builders run unsandboxed, and in single-user mode they run as root and can rewrite any store path, including the `git` and `claude` every other repo's session runs. That reopens cross-repo persistence one launch after an agent edits `flake.nix` (an R2-shaped loop), or on the first launch in a repo whose author wrote the flake.
+This is the highest-impact risk ramekin has, because every session goes through it. The build phase evaluates the project flake and realizes its devShell with `/nix` writable. Any derivation that builds rather than substitutes runs its builder there. Nix's build sandbox needs user namespaces, which Docker's default seccomp profile blocks, so builders run unsandboxed, and in single-user mode they run as root with network access. It needs no hijacked agent: the repo author's flake does this on the first launch in a cloned repo (R1), and a hijacked agent gets the same one launch after editing `flake.nix` (R2).
 
-The image already pins `accept-flake-config = false`, so a flake's `nixConfig` can't add a substituter and trusted key that serves a poisoned path under a legitimate store hash. The rest of the mitigation is a nix-daemon inside the build container with a `nixbld` build-users group: builders then run as unprivileged users who can write only their own outputs, while store paths stay root-owned and read-only. That's per-container, so it stays runtime-neutral and needs no added capabilities. It isn't built yet.
+A root builder can rewrite anything under `/nix`, not only store paths:
+
+- **Store paths**, including the `git`, `nix`, and `claude` every other repo's sessions run. Those sessions hold credentials (R4), so this is cross-repo persistence with credential access.
+- **Profiles and stamps** under `/nix/var/ramekin`. Repointing another repo's profile changes what its next session enters.
+- **Nix's fetcher and evaluation caches**, kept in the volume at `/nix/var/ramekin/cache` so relaunches don't refetch. A poisoned evaluation cache can hand another repo's build the wrong derivation.
+
+`--rebuild` doesn't recover from this: the host skips the build container whenever its stamp copy matches and the volume exists, so a poisoned profile keeps being entered, and a rebuild trusts the poisoned store and caches. The recovery is to delete the volume (`docker volume rm ramekin-nix`, or its Apple `container` equivalent) and let the next launch rebuild from scratch.
+
+The image already pins `accept-flake-config = false`, so a flake's `nixConfig` can't add a substituter and trusted key that serves a poisoned path under a legitimate store hash. The rest of the mitigation is a nix-daemon inside the build container with a `nixbld` build-users group: builders then run as unprivileged users who can write only their own outputs, while store paths, `/nix/var` (profiles, stamps, caches), and the database stay root-owned and written only by the daemon. That's per-container, so it stays runtime-neutral and needs no added capabilities. It isn't built yet.
 
 ### R14: Tracked files leak into the shared, readable store
 
-Evaluating the project flake copies every git-tracked file into `/nix/store/<hash>-source`. Masks don't apply to that copy, so a masked tracked file (`.envrc`, a `secrets/` dir) is readable at its store path, and the store is shared, so repo B's session can read repo A's source. Untracked files (`.env`, `target/`) are never copied.
+Evaluating the project flake copies every git-tracked file into `/nix/store/<hash>-source`. Masks don't apply to that copy, so a masked tracked file (`.envrc`, a `secrets/` dir) is readable at its store path. Untracked files (`.env`, `target/`) are never copied. The store is shared, so the copy is readable from two places:
+
+- **Another repo's agent session**, which mounts the whole store read-only.
+- **Another repo's build phase.** A flake's builders read the store, run unsandboxed, and have network access, so a cloned repo's flake can collect every other repo's tracked source on its first launch and send it out, with no agent involved. R13's build users don't stop this, because store paths stay world-readable; only nix's build sandbox or a per-repo store would.
 
 Deleting the project's source path after the build phase, when it isn't in the profile's closure (the common case, since devShells rarely reference `./`), would close most of it. Per-repo store volumes close it fully, at the cost of a store per repo. Until then, masks don't cover tracked files in a repo with a flake.
 
