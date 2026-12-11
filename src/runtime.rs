@@ -236,6 +236,7 @@ fn apple_run_args(session: &Session) -> Result<Vec<String>> {
         .chain(["--workdir", session.working_dir])
         .chain(["--entrypoint", session.entrypoint])
         .map(str::to_string)
+        .chain(["--label".into(), version_label()])
         .collect();
 
     args.extend(apple_mount_args(session.binds, session.volumes)?);
@@ -295,6 +296,13 @@ fn apple_mount_args(binds: &[config::ResolvedMount], volumes: &[Volume]) -> Resu
     Ok(args)
 }
 
+/// Records which ramekin launched a container, since nothing else on it does.
+const VERSION_LABEL: &str = "ramekin.version";
+
+fn version_label() -> String {
+    format!("{VERSION_LABEL}={}", crate::VERSION)
+}
+
 /// Memory for every Apple VM. The machine's default (as low as 1 GiB) is
 /// too small: patchelf OOMs rewriting claude-code's 385 MB ELF in a nix
 /// build, and agent sessions thrash the page cache or get OOM-killed.
@@ -306,6 +314,7 @@ fn apple_oneshot_args(oneshot: &Oneshot) -> Result<Vec<String>> {
         .chain(["--entrypoint", oneshot.entrypoint])
         .chain(["--memory", APPLE_MEMORY])
         .map(str::to_string)
+        .chain(["--label".into(), version_label()])
         .collect();
     args.extend(apple_mount_args(oneshot.binds, oneshot.volumes)?);
     for var in oneshot.env {
@@ -369,6 +378,7 @@ fn docker_oneshot_args(oneshot: &Oneshot) -> Result<Vec<String>> {
         .into_iter()
         .chain(["--entrypoint", oneshot.entrypoint])
         .map(str::to_string)
+        .chain(["--label".into(), version_label()])
         .collect();
     // `--mount` is CSV, so a quoted field carries any path, commas and
     // colons included.
@@ -475,6 +485,7 @@ struct AgentService {
     tty: bool,
     working_dir: String,
     entrypoint: Vec<String>,
+    labels: BTreeMap<&'static str, &'static str>,
     environment: Vec<String>,
     volumes: Vec<VolumeBind>,
     command: Vec<String>,
@@ -550,6 +561,7 @@ fn generate_compose(session: &Session, empty_dir: &Path) -> Result<String> {
                 tty: true,
                 working_dir: session.working_dir.to_string(),
                 entrypoint: vec![session.entrypoint.to_string()],
+                labels: BTreeMap::from([(VERSION_LABEL, crate::VERSION)]),
                 environment,
                 volumes,
                 command: session.command.to_vec(),
@@ -674,6 +686,13 @@ mod tests {
         session.entrypoint = "claude";
         let yaml = compose(&session);
         assert!(yaml.contains("entrypoint:\n    - claude"), "{yaml}");
+    }
+
+    #[test]
+    fn generate_compose_labels_the_ramekin_version() {
+        let yaml = compose(&session(&[], &[], &[]));
+        let label = format!("labels:\n      ramekin.version: {}\n", crate::VERSION);
+        assert!(yaml.contains(&label), "{yaml}");
     }
 
     #[test]
@@ -804,6 +823,8 @@ mod tests {
                 "sh",
                 "--memory",
                 "4G",
+                "--label",
+                &version_label(),
                 "-v",
                 "/host/repo:/workspace/x-1:ro",
                 "-v",
@@ -870,6 +891,8 @@ mod tests {
                 "ramekin-test-build",
                 "--entrypoint",
                 "sh",
+                "--label",
+                &version_label(),
                 "--mount",
                 r#"type=bind,"source=/host/a,b ""c""","target=/workspace/x-1",readonly"#,
                 "--mount",
@@ -943,6 +966,8 @@ mod tests {
                 "/workspace/x-1",
                 "--entrypoint",
                 "pi",
+                "--label",
+                &version_label(),
                 "-v",
                 "/host/repo:/workspace/slug",
                 "-v",
