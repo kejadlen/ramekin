@@ -2,7 +2,7 @@
 # store volume writable and the workspace and harness read-only. It builds
 # the harness shell named after the session's agent (`$RAMEKIN_AGENT`), or
 # `default` when the harness has none, into a per-repo profile, and links
-# the bash `nix develop` will start in beside it.
+# the bash the agent container enters it with beside it.
 #
 # `$RAMEKIN_STAMP` fingerprints everything the build reads (the harness
 # dir, the repo's tracked nix files, the agent). When it matches the stamp

@@ -1043,11 +1043,15 @@ impl Ramekin {
             })
             .collect();
         // Enter the built profile, then run the agent inside it.
-        let command: Vec<String> = ["develop", &profile, "-c", &agent.command]
-            .into_iter()
-            .map(str::to_string)
-            .chain(agent_command(agent, &self.config.profile.args, agent_args))
-            .collect();
+        let entrypoint = format!("{profile}-bash/bin/bash");
+        let command = nix_enter_command(
+            &profile,
+            std::iter::once(agent.command.clone()).chain(agent_command(
+                agent,
+                &self.config.profile.args,
+                agent_args,
+            )),
+        );
         let volumes = [runtime::Volume {
             name: NIX_VOLUME,
             target: "/nix",
@@ -1064,7 +1068,7 @@ impl Ramekin {
             dir: &session_dir,
             image: NIX_IMAGE,
             working_dir: &self.workspace_target,
-            entrypoint: "nix",
+            entrypoint: &entrypoint,
             command: &command,
             binds: &binds,
             masks: &masks,
@@ -1469,10 +1473,27 @@ fn nix_build_command(profile: &str, project: Option<&str>) -> Vec<String> {
     command
 }
 
+/// Enters a built profile and execs a command inside it: `$1` is the
+/// profile, the rest is the command. `nix print-dev-env` prints the rc script
+/// `nix develop` would source, without `nix develop`'s lookup of
+/// `nixpkgs#bashInteractive`, which can't resolve in a session and logs an
+/// `error (ignored)` on every launch.
+const NIX_ENTER_SCRIPT: &str =
+    r#"profile=$1; shift; rc=$(nix print-dev-env "$profile") || exit; eval "$rc"; exec "$@""#;
+
+/// The linked bash's arguments in the agent container: enter `profile`, then
+/// exec `command`.
+fn nix_enter_command(profile: &str, command: impl IntoIterator<Item = String>) -> Vec<String> {
+    ["-c", NIX_ENTER_SCRIPT, "bash", profile]
+        .into_iter()
+        .map(str::to_string)
+        .chain(command)
+        .collect()
+}
+
 /// Env for an agent container entering a built profile: the bash the build
 /// phase linked, ahead of the image's PATH, and nix opening the store
-/// read-only. `nix develop` looks up `nixpkgs` in the flake registry for an
-/// interactive bash; with no registry it falls back to that PATH.
+/// read-only.
 fn nix_session_env(profile: &str) -> Vec<config::EnvVar> {
     vec![
         config::EnvVar {
@@ -1483,7 +1504,7 @@ fn nix_session_env(profile: &str) -> Vec<config::EnvVar> {
         },
         config::EnvVar {
             name: "NIX_CONFIG".to_string(),
-            value: Some("store = local?read-only=true\nflake-registry =".to_string()),
+            value: Some("store = local?read-only=true".to_string()),
         },
     ]
 }
@@ -1582,6 +1603,60 @@ mod tests {
         // So does any file in the harness dir.
         fs_err::write(harness.path().join("config.kdl"), "runtime \"apple\"").unwrap();
         assert_ne!(stamp(), edited);
+    }
+
+    /// Runs `NIX_ENTER_SCRIPT` on a profile `/p` with a stub `nix` whose
+    /// `print-dev-env` prints `rc` and exits with `status`.
+    fn run_nix_enter_script(rc: &str, status: u8, command: &[&str]) -> std::process::Output {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("nix");
+        fs_err::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n[ \"$1 $2\" = 'print-dev-env /p' ] || exit 99\nprintf '%s' '{rc}'\nexit {status}\n"
+            ),
+        )
+        .unwrap();
+        fs_err::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap()
+        );
+        std::process::Command::new("bash")
+            .args(nix_enter_command(
+                "/p",
+                command.iter().map(|s| s.to_string()),
+            ))
+            .env("PATH", path)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn nix_enter_script_runs_the_command_inside_the_profile_env() {
+        let out = run_nix_enter_script(
+            "FOO=entered; export FOO",
+            0,
+            &[
+                "sh",
+                "-c",
+                r#"printf '%s|%s|%s' "$FOO" "$1" "$2""#,
+                "_",
+                "a b",
+                "c",
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "entered|a b|c");
+    }
+
+    #[test]
+    fn nix_enter_script_stops_when_print_dev_env_fails() {
+        let out = run_nix_enter_script("", 3, &["echo", "ran"]);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
     }
 
     #[test]

@@ -16,7 +16,7 @@ ARG TARGETARCH
 FROM nix-${TARGETARCH} AS nix
 
 # Alpine is only a shell and a CA bundle: nothing in a session runs against
-# its libc. The bash `nix develop` starts in comes from the store too: the
+# its libc. The bash that enters the profile comes from the store too: the
 # build phase links the devShell's own.
 FROM alpine:3
 COPY --from=nix /nix-static /usr/local/bin/nix

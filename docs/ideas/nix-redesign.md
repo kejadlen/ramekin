@@ -140,12 +140,14 @@ and repos, with the harness dir mounted read-only (target TBD, e.g.
    **read-only**, entering the already-built profile:
 
    ```sh
-   nix develop /nix/var/ramekin/<slug> -c pi …
+   eval "$(nix print-dev-env /nix/var/ramekin/<slug>)"; exec pi …
    ```
 
-   Entering a built profile needs no store writes and no evaluation. (Exact
-   invocation to verify; sourcing the profile's `env-bin` rc script
-   directly is the fallback.)
+   Entering a built profile needs no store writes and no evaluation.
+   `nix develop <profile> -c pi …` works too, but it first tries to
+   resolve `nixpkgs#bashInteractive`, which fails in the session and logs
+   `error (ignored)` on every launch; `print-dev-env` prints the same rc
+   script without that lookup.
 
    - The override is the **bare path**, not `path:`. Nix sees a git repo
      and copies only tracked files; `path:` would copy everything,
@@ -363,14 +365,13 @@ built profile with `/nix` mounted read-only.
 - **The image is alpine plus a static nix** from Hydra's latest
   `buildStatic.nix-cli` on master, fetched with `ADD` per architecture.
   Alpine supplies only `/bin/sh` and the CA bundle.
-- **A read-only store needs three settings.** The agent container opens
+- **A read-only store needs two settings.** The agent container opens
   it as `local?read-only=true` (the `read-only-local-store` feature);
   without it nix tries to remount `/nix/store` writable and fails. That
   mode reads only the database file, so the image sets
   `use-sqlite-wal = false`, or the build phase's writes sit in a WAL the
-  agent can't see. And `flake-registry =` keeps `nix develop` from
-  looking up `nixpkgs` for an interactive bash.
-- **Bash comes from the store.** `nix develop` needs a `bash` on PATH
+  agent can't see.
+- **Bash comes from the store.** Entering the profile needs a `bash`
   before the shell exists. The build phase links the devShell's
   `stdenv.shell` beside the profile (`<profile>-bash`, also a GC root),
   and the agent container puts it first on PATH.
